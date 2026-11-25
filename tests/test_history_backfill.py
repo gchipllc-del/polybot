@@ -383,3 +383,186 @@ def test_run_never_glues_a_new_row_onto_a_torn_one(tmp_path, monkeypatch, slept)
     get, _ = _run_api({"KXA": ["A-1"]})
     assert hb.cmd_run(["KXA"], 100, get=get) == 0
     assert hb._seen_tickers(out) == {"A-1"}
+
+
+# ── export and the resume scan stream the backfill file (research-tools#3) ──
+
+def _export_reference(src: Path, dst: Path) -> None:
+    """The export as it was before it streamed (whole file read, every parsed candle row
+    kept), copied verbatim as the oracle: the streamed export must write the same bytes."""
+    markets: dict = {}
+    candles: dict = {}
+    for line in src.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if d.get("t") == "market":
+            markets[d["ticker"]] = d
+        elif d.get("t") == "candle":
+            candles.setdefault(d["ticker"], []).append(d)
+    from datetime import datetime, timezone
+    with open(dst, "w", encoding="utf-8") as f:
+        for tk, m in markets.items():
+            close_ts = hb._iso_to_ts(m.get("close_time"))
+            if close_ts is None:
+                continue
+            for c in sorted(candles.get(tk, []), key=lambda c: c.get("end_period_ts") or 0):
+                ts = c.get("end_period_ts")
+                if ts is None:
+                    continue
+                yb = hb._dollars(c, "yes_bid")
+                ya = hb._dollars(c, "yes_ask")
+                if yb is None and ya is None:
+                    continue
+                mins_left = (close_ts - float(ts)) / 60.0
+                if mins_left <= 0:
+                    continue
+                f.write(json.dumps({
+                    "t": "obs", "src": "backfill",
+                    "ts": datetime.fromtimestamp(float(ts), tz=timezone.utc).isoformat(),
+                    "series": m.get("series"), "ticker": tk,
+                    "strike": m.get("floor_strike"),
+                    "mins_left": round(mins_left, 2),
+                    "yes_bid": yb, "yes_ask": ya,
+                    "no_bid": (round(1 - ya, 4) if ya is not None else None),
+                    "no_ask": (round(1 - yb, 4) if yb is not None else None),
+                }, separators=(",", ":")) + "\n")
+            f.write(json.dumps({"t": "settle", "src": "backfill", "ticker": tk,
+                                "series": m.get("series"), "result": m.get("result")},
+                               separators=(",", ":")) + "\n")
+
+
+def _awkward_backfill(path: Path) -> None:
+    """Every ordering the export has to keep: candles before their market row, a market
+    row written twice (the last wins, the first position stays), candles out of time
+    order and with equal times, both price shapes, candles with no time or no price, a
+    row with spaces after its colons, a torn line, a market with no close time, a
+    candle after its market's close, and candles of a ticker that has no market row."""
+    def c(tk, ts, bid, ask, shape="cents"):
+        row = {"t": "candle", "series": "KXA", "ticker": tk, "end_period_ts": ts}
+        if shape == "cents":
+            row.update({"yes_bid": {"close": bid}, "yes_ask": {"close": ask}})
+        else:
+            row.update({"yes_bid": {"close_dollars": f"{bid / 100:.4f}"},
+                        "yes_ask": {"close_dollars": f"{ask / 100:.4f}"}})
+        return json.dumps(row, separators=(",", ":"))
+
+    def m(tk, close="2026-06-01T12:15:00Z", **kw):
+        return json.dumps({"t": "market", "series": "KXA", "ticker": tk, "result": "yes",
+                           "open_time": "2026-06-01T12:00:00Z", "close_time": close,
+                           "floor_strike": 64000.0, "volume": 5, **kw},
+                          separators=(",", ":"))
+
+    t0 = 1780315200                                   # 2026-06-01T12:00Z
+    rows = [
+        c("A", t0 + 180, 50, 54), c("A", t0 + 60, 40, 44),     # before A's market row
+        m("A"),
+        c("A", t0 + 120, 45, 49, "dollars"), c("A", t0 + 120, 46, 50),  # equal times
+        json.dumps({"t": "candle", "series": "KXA", "ticker": "A",
+                    "end_period_ts": t0 + 240}),                         # no price
+        json.dumps({"t": "candle", "series": "KXA", "ticker": "A",
+                    "yes_bid": {"close": 1}}),                           # no time
+        c("A", t0 + 3600, 60, 64),                                       # after close
+        m("B", volume=1), c("B", t0 + 300, 10, 12),
+        '{"t": "market", "series": "KXA", "ticker": "C", "result": "no", '
+        '"open_time": "2026-06-01T12:00:00Z", "close_time": "2026-06-01T12:15:00Z"}',
+        c("C", t0 + 30, 70, 72),
+        '{"t":"candle","ticker":"A","end_per',                          # torn line
+        m("B", volume=2),                                                # B again: last wins
+        m("D", close=None), c("D", t0 + 60, 1, 2),                       # no close time
+        c("ORPHAN", t0 + 60, 5, 6),
+    ]
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+def test_export_writes_the_same_bytes_as_before_it_streamed(tmp_path, monkeypatch, capsys):
+    src = tmp_path / "bf.jsonl"
+    _awkward_backfill(src)
+    want = tmp_path / "want.jsonl"
+    _export_reference(src, want)
+    monkeypatch.setattr(hb, "OUT", src)
+    monkeypatch.setattr(hb, "EXPORT", tmp_path / "got.jsonl")
+    assert hb.cmd_export() == 0
+    got = (tmp_path / "got.jsonl").read_bytes()
+    assert got == want.read_bytes()
+    rows = [json.loads(x) for x in got.decode().splitlines()]
+    assert [r["ticker"] for r in rows if r["t"] == "settle"] == ["A", "B", "C"]
+    assert [r["yes_bid"] for r in rows if r["ticker"] == "A" and r["t"] == "obs"] == \
+        [0.4, 0.45, 0.46, 0.5]                     # sorted; equal times in file order
+
+
+def test_export_still_raises_on_a_candle_row_without_a_ticker(tmp_path, monkeypatch):
+    src = tmp_path / "bf.jsonl"
+    src.write_text('{"t":"candle","end_period_ts":1,"yes_bid":{"close":5}}\n',
+                   encoding="utf-8")
+    monkeypatch.setattr(hb, "OUT", src)
+    monkeypatch.setattr(hb, "EXPORT", tmp_path / "got.jsonl")
+    with pytest.raises(KeyError):
+        hb.cmd_export()
+
+
+def _big_backfill(path: Path, markets: int = 40, per: int = 500) -> None:
+    """Rows in the current API shape (about 420 bytes a candle row), as cmd_run writes."""
+    t0 = 1780315200
+    with open(path, "w", encoding="utf-8") as f:
+        for k in range(markets):
+            tk = f"KXHIGHNY-26JUN{k:02d}-B{70 + k % 9}.5"
+            close = t0 + (k + 1) * 86400
+            f.write(json.dumps({"t": "market", "series": "KXHIGHNY", "ticker": tk,
+                                "result": "yes" if k % 6 == 2 else "no",
+                                "open_time": hb.datetime.fromtimestamp(
+                                    close - per * 60, tz=hb.timezone.utc).isoformat(),
+                                "close_time": hb.datetime.fromtimestamp(
+                                    close, tz=hb.timezone.utc).isoformat(),
+                                "floor_strike": 70.0 + k % 9, "volume": 100 + k},
+                               separators=(",", ":")) + "\n")
+            for j in range(per):
+                p = 0.02 + (j * 7 % 95) / 100
+                ohlc = lambda v: {f"{x}_dollars": f"{v:.4f}"  # noqa: E731
+                                  for x in ("open", "low", "high", "close")}
+                f.write(json.dumps({"t": "candle", "series": "KXHIGHNY", "ticker": tk,
+                                    "end_period_ts": close - (per - j) * 60,
+                                    "open_interest_fp": "1520.00", "volume_fp": "3.00",
+                                    "price": {"previous_dollars": None, **ohlc(p)},
+                                    "yes_bid": ohlc(p - 0.01), "yes_ask": ohlc(p + 0.01)},
+                                   separators=(",", ":")) + "\n")
+
+
+def _peak_bytes(fn) -> int:
+    import tracemalloc
+    tracemalloc.start()
+    try:
+        fn()
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+def test_export_and_the_resume_scan_do_not_hold_the_file_in_memory(tmp_path, monkeypatch,
+                                                                  capsys):
+    """Before: both read the whole file and parsed every row (the export kept them all):
+    about 2x and 7x the file size here, 2.7 GB and 9 GB on the weather backfill. Now
+    the scan holds a line at a time and the export four values per candle."""
+    src = tmp_path / "bf.jsonl"
+    _big_backfill(src)
+    size = src.stat().st_size                        # about 8 MB
+    monkeypatch.setattr(hb, "OUT", src)
+    monkeypatch.setattr(hb, "EXPORT", tmp_path / "got.jsonl")
+    seen: set = set()
+    scan_peak = _peak_bytes(lambda: seen.update(hb._seen_tickers(src)))
+    assert len(seen) == 40
+    assert scan_peak < size / 20, (scan_peak, size)
+    export_peak = _peak_bytes(hb.cmd_export)
+    assert export_peak < size / 2, (export_peak, size)
+    want = tmp_path / "want.jsonl"
+    _export_reference(src, want)
+    assert (tmp_path / "got.jsonl").read_bytes() == want.read_bytes()
+
+
+def test_resume_scan_reads_market_rows_written_with_or_without_spaces(tmp_path):
+    src = tmp_path / "bf.jsonl"
+    src.write_text('{"t":"market","ticker":"A"}\n{"t": "market", "ticker": "B"}\n'
+                   '{"t":"candle","ticker":"C","note":"market"}\n'
+                   '{"t":"marketish","ticker":"D"}\n{"t":"market","tick\n', encoding="utf-8")
+    assert hb._seen_tickers(src) == {"A", "B"}
