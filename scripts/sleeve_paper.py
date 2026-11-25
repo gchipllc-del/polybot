@@ -89,6 +89,7 @@ HEARTBEAT = DATA / "sleeve_paper_heartbeat.json"
 # runs in a hidden window with nothing redirected, so until this file existed a warning
 # was gone the moment it was printed.
 LOG = Path(os.environ.get("SLEEVE_PAPER_LOG") or (ROOT / "logs" / "sleeve_paper.log"))
+LOG_MAX_BYTES = 5_000_000  # past this the log rolls to <name>.1 (one old file kept)
 CATALOG = Path(os.environ.get("SLEEVE_DIR") or (ROOT / "data" / "sleeves")) / "catalog.json"
 SCREEN = CATALOG.parent / "screen.json"
 
@@ -473,11 +474,25 @@ def _default_regime():
 
 # ── one cycle ─────────────────────────────────────────────────────────────────
 
+def _roll_log(log: Path) -> None:
+    """Keep the log bounded: once it reaches LOG_MAX_BYTES it becomes <name>.1 (replacing
+    the previous .1) and a new file starts. A roll that fails - Windows refuses to rename
+    a file another process has open - is simply tried again on the next line; it never
+    stops a cycle, and the line is still written."""
+    try:
+        if log.stat().st_size < LOG_MAX_BYTES:
+            return
+        os.replace(log, log.with_name(log.name + ".1"))
+    except OSError:
+        pass
+
+
 def _log_line(log: Path | None, msg: str) -> None:
     """Append one UTC-stamped line to the trader's log. Never raises: a locked or
     unwritable log file is no reason to stop trading."""
     if log is None:
         return
+    _roll_log(log)
     try:
         from lib.jsonl_io import append_lines
         append_lines(log, [f"{_iso(_now())[:19]}Z {msg}"])

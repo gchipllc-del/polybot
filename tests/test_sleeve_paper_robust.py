@@ -566,6 +566,32 @@ def test_the_log_follows_the_ledger_like_the_lock(paths, monkeypatch):
     assert sp.LOG.name == "sleeve_paper.log" and sp.LOG.parent.name == "logs"
 
 
+def test_the_log_rolls_over_and_stays_bounded(tmp_path, monkeypatch):
+    """logs/sleeve_paper.log gained a line every two minutes for good. Past
+    LOG_MAX_BYTES it rolls to .1 (one old file kept); a roll Windows refuses - the file
+    open in another process - costs nothing: the line is still written."""
+    assert sp.LOG_MAX_BYTES == 5_000_000
+    monkeypatch.setattr(sp, "LOG_MAX_BYTES", 1000)
+    log = tmp_path / "sleeve_paper.log"
+    for i in range(100):
+        sp._log_line(log, f"line {i:03d} " + "x" * 40)
+    old = log.with_name("sleeve_paper.log.1")
+    assert log.stat().st_size < 1000 + 80 and old.stat().st_size >= 1000
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["sleeve_paper.log",
+                                                         "sleeve_paper.log.1"]
+    assert "line 099" in log.read_text(encoding="utf-8")       # nothing lost at the seam
+    lines = (old.read_text(encoding="utf-8") + log.read_text(encoding="utf-8")).splitlines()
+    assert lines[-1].endswith("line 099 " + "x" * 40) and len(lines) == len(set(lines))
+
+    def refused(src, dst):
+        raise PermissionError("in use by another process")
+    monkeypatch.setattr(sp.os, "replace", refused)
+    size = log.stat().st_size
+    for i in range(30):
+        sp._log_line(log, f"held open {i}")
+    assert log.stat().st_size > size and "held open 29" in log.read_text(encoding="utf-8")
+
+
 def test_a_log_or_console_that_cannot_be_written_never_stops_a_cycle(tmp_path, monkeypatch):
     rp, lp = tmp_path / "rules.jsonl", tmp_path / "ledger.jsonl"
     favorites(rp, series=["SA", "SB"])

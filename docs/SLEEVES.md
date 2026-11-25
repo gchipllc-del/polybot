@@ -86,7 +86,8 @@ another rule's verdict.
 
 `sleeve_paper.py run` (the PolybotSleeves task) and `cycle` hold a single-instance lock:
 one trader per ledger, and a second copy stands down. What they print is also appended to
-`logs\sleeve_paper.log`. Every cycle writes `data\sleeve_paper_heartbeat.json`, also a
+`logs\sleeve_paper.log`. At 5 MB that log rolls to `sleeve_paper.log.1` (one old file is
+kept, so at most about 10 MB in all). Every cycle writes `data\sleeve_paper_heartbeat.json`, also a
 cycle that fails, and next to its old counts it says why a live trader may not be trading:
 
 | heartbeat key | meaning |
