@@ -1566,3 +1566,49 @@ def test_failed_fill_checks_warn_when_seen_on_two_runs(results, world):
     assert [st for st, _ in _sleeves(world, results, dict(some, depth_errors=0))] == [hc.OK]
     world.next_run(15)
     assert [st for st, _ in _sleeves(world, results, some)] == [hc.OK]   # count restarted
+
+
+# ── owner decision E: retired tasks and pages ─────────────────────────────────
+
+def test_a_retired_task_still_registered_is_a_note_never_a_fault(results, windows):
+    """PolybotHermes is no longer installed. A host that registered it before is told
+    how to remove it - an OK line, never a FAIL or a repair - and a host without it hears
+    nothing."""
+    sched = windows(FakeScheduler(dict(ALL_RUNNING, PolybotNews="Ready",
+                                       PolybotHermes="Ready")))
+    hc.check_tasks(repair=True)
+    assert _by_status(results, hc.FAIL) == [] and _by_status(results, hc.WARN) == []
+    assert "PolybotHermes is retired ('Ready') - re-run install_autostart.ps1 to remove it" \
+        in _by_status(results, hc.OK)
+    assert sched.sent == []                       # nothing started, stopped or removed
+    assert "PolybotHermes" not in hc.TASKS
+
+    results.clear()
+    windows(FakeScheduler(dict(ALL_RUNNING, PolybotNews="Ready")))
+    hc.check_tasks(repair=True)
+    assert not [m for m in _by_status(results, hc.OK) if "retired" in m]
+
+
+def test_the_installer_registers_exactly_what_the_watchdog_expects():
+    """install_autostart.ps1 and healthcheck.TASKS must agree: the long-running bots the
+    watchdog judges, plus the two run-and-exit tasks - and PolybotHermes is removed, not
+    registered. The weather page (5154) is gone from what the installer advertises."""
+    import re
+    ps1 = (ROOT / "scripts" / "windows" / "install_autostart.ps1").read_text(encoding="utf-8")
+    block = ps1[ps1.index("$tasks = @("):ps1.index("\n$retired = @(")]
+    names = re.findall(r'Name = "(\w+)"', block)
+    assert sorted(names) == sorted(hc.TASKS + [hc.NEWS_TASK, "PolybotHealth"]), names
+    assert re.search(r'\$retired = @\("PolybotHermes"\)', ps1)
+    assert "Unregister-ScheduledTask -TaskName $name" in ps1
+    assert ps1.index("Remove-Retired\n\n# find the python") > 0   # runs on every install
+    assert "5154" not in ps1
+    limits = dict(re.findall(r'Name = "(\w+)";[^}]*?LimitMin = (\d+)', block))
+    assert limits == {"PolybotHealth": "10", "PolybotNews": "20"}   # news-health#3
+
+
+def test_the_retired_trend_snapshot_is_no_longer_judged(results, world):
+    """The collector no longer writes the hourly trend snapshot (stage0_history.jsonl):
+    its absence is not 'no trend snapshots yet', and the file is not counted."""
+    world.write("stage0_crypto.jsonl", "{}\n", age_min=0.5)
+    hc.check_data_flow()
+    assert not [m for st, sec, m in results if "trend" in m]

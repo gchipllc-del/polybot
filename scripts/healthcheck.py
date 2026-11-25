@@ -50,6 +50,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 IS_WIN = sys.platform.startswith("win")
 TASKS = ["PolybotDashboards", "PolybotStage0", "PolybotPaper", "PolybotSleeves"]
 NEWS_TASK = "PolybotNews"                # hourly, runs and exits: 'Ready' is its normal state
+RETIRED_TASKS = ["PolybotHermes"]        # no longer installed (owner decision E, 2026-11-25)
 TASK_CMD = {                             # what each task runs (install_autostart.ps1)
     "PolybotDashboards": "scripts\\run_dashboards.py",
     "PolybotStage0": "scripts\\stage0_collector.py collect",
@@ -63,7 +64,7 @@ QUERY_DONE = "polybot-task-query-done"   # echoed after the task list: PowerShel
 PORTS = [("crypto dashboard", 5153), ("weather dashboard", 5154), ("command center", 5155)]
 STAGE0_LOG = ROOT / "data" / "stage0_crypto.jsonl"
 PAPER_LOG = ROOT / "data" / "paper_crypto15.jsonl"
-HISTORY_LOG = ROOT / "data" / "stage0_history.jsonl"
+HISTORY_LOG = ROOT / "data" / "stage0_history.jsonl"   # the trend snapshot: retired, not judged
 
 # A collector cycle is 60s; anything past 10 minutes means it is not actually working
 # even if the process exists. This threshold is the whole point of the file.
@@ -732,7 +733,7 @@ def check_tasks(repair: bool) -> None:
     if not IS_WIN:
         record(WARN, "tasks", "not Windows - skipping scheduled-task check")
         return
-    states, answered = _task_states(TASKS + [NEWS_TASK])
+    states, answered = _task_states(TASKS + [NEWS_TASK] + RETIRED_TASKS)
     if not answered and not states:
         # No answer is not "four tasks missing": that sent the owner to re-run the
         # installer while everything was running. Nothing is known, so nothing is repaired.
@@ -761,6 +762,10 @@ def check_tasks(repair: bool) -> None:
         record(WARN, "tasks", f"Task Scheduler's answer was cut short - state unknown for "
                               f"{', '.join(unknown)}")
     _news_task(states.get(NEWS_TASK), repair)
+    for t in RETIRED_TASKS:              # a note, never a fault, and never touched
+        if t in states:
+            record(OK, "tasks", f"{t} is retired ('{states[t]}') - re-run "
+                                f"install_autostart.ps1 to remove it")
 
 
 def check_ports() -> None:
@@ -864,10 +869,6 @@ def check_data_flow() -> None:
     else:
         record(WARN, "data", "paper ledger empty - no rule has fired yet")
 
-    if HISTORY_LOG.exists():
-        record(OK, "data", f"trend history {_rows(HISTORY_LOG)} snapshots")
-    else:
-        record(WARN, "data", "no trend snapshots yet (written hourly)")
 
 
 def _judge_paper_ledger() -> None:

@@ -64,3 +64,20 @@ heartbeat keys:
 - keys absent (a trader not restarted since the pull): unknown, as before.
 
 **On the host:** restart PolybotSleeves after the pull so the heartbeat carries them.
+
+### Retired: PolybotHermes, the weather page, the trend snapshot (owner decision E)
+
+- `install_autostart.ps1` no longer registers **PolybotHermes** and removes a
+  registration left by an earlier install (silently when there is none; `-Uninstall`
+  removes it too). `py scripts\hermes.py review` still runs by hand.
+- `[tasks]` never expected PolybotHermes; a host that still has it registered gets an
+  OK note, `PolybotHermes is retired (...) - re-run install_autostart.ps1 to remove it`,
+  never a fault and never a repair.
+- The installer no longer advertises the weather page on port 5154 (its summary lists
+  5153 and the command center on 5155). The `[ports]` list itself is changed with the
+  dashboards (`run_dashboards` no longer starts that page).
+- `[data]` no longer reports the hourly trend snapshot (`stage0_history.jsonl`), which
+  the collector no longer writes: no "no trend snapshots yet" warning on a fresh install.
+
+**On the host:** re-run `install_autostart.ps1` once (it also applies the PolybotNews /
+PolybotHealth time limits); it prints `removed retired task PolybotHermes`.
