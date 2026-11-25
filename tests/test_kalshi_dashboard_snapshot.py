@@ -13,8 +13,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import lib.kalshi_dashboard as kd  # noqa: E402
 
-SECTIONS = {"live": "_live_markets_payload", "paper": "_paper_payload",
-            "account": "_account_payload", "cron": "_cron_health_payload",
+SECTIONS = {"account": "_account_payload",
             "stage0": "_stage0_payload", "shadow": "_shadow_payload",
             "trading": "_trading_status_payload", "paper_crypto": "_paper_crypto_payload"}
 
@@ -47,10 +46,10 @@ def test_first_request_builds_then_the_snapshot_is_reused(monkeypatch):
     calls = []
     _setup(monkeypatch, calls)
     first = kd._all_payload(wait_s=3)
-    assert set(SECTIONS) <= set(first) and len(calls) == 8
+    assert set(SECTIONS) <= set(first) and len(calls) == len(SECTIONS)
     _wait_idle()
     second = kd._all_payload(wait_s=3)
-    assert len(calls) == 8 and second["stage0"] == first["stage0"]       # no recompute
+    assert len(calls) == len(SECTIONS) and second["stage0"] == first["stage0"]       # no recompute
 
 
 def test_a_stale_snapshot_is_served_at_once_while_one_rebuild_runs(monkeypatch):
@@ -64,7 +63,7 @@ def test_a_stale_snapshot_is_served_at_once_while_one_rebuild_runs(monkeypatch):
     again = kd._all_payload(wait_s=3)                                    # still rebuilding
     assert time.monotonic() - t0 < 0.4                 # not the 0.6 s rebuild
     assert served["stage0"] == old["stage0"] == again["stage0"]
-    assert len(calls) <= 16                            # one rebuild in flight, not two
+    assert len(calls) <= 2 * len(SECTIONS)             # one rebuild in flight, not two
     _wait_idle()
     assert kd._all_payload(wait_s=3)["stage0"] != old["stage0"]          # replaced
     _wait_idle()                   # (that request started one more: let it finish here)
@@ -75,7 +74,7 @@ def test_a_broken_panel_degrades_to_its_own_error(monkeypatch):
     _setup(monkeypatch, calls, broken=("account",))
     out = kd._all_payload(wait_s=3)
     assert out["account"] == {"error": "account feed down"}
-    assert out["live"]["panel"] == "live"
+    assert out["stage0"]["panel"] == "stage0"
 
 
 def test_route_serves_the_snapshot(monkeypatch):
@@ -191,7 +190,7 @@ def test_the_body_says_whether_a_rebuild_is_in_flight(monkeypatch):
     served = kd._all_payload(wait_s=3)                 # stale: this request starts one
     assert datetime.fromisoformat(served["rebuild_started"]) >= started
     again = kd._all_payload(wait_s=3)                  # the same rebuild, not a second
-    assert again["rebuild_started"] == served["rebuild_started"] and len(calls) <= 16
+    assert again["rebuild_started"] == served["rebuild_started"] and len(calls) <= 2 * len(SECTIONS)
     _wait_idle()
     assert _serve_fresh(monkeypatch)["rebuild_started"] is None
 
@@ -249,3 +248,25 @@ def test_the_page_says_warming_instead_of_drawing_zeros():
     assert "'last refresh: '" not in page
     for said in ("STALE - ", "data.age_s", "data.last_rebuild_error", "data.rebuild_started"):
         assert said in page, said
+
+
+def test_only_the_five_live_panels_and_one_route_remain(monkeypatch):
+    """Owner decision E (2026-11-25): seven legacy panels read files only the macOS launchd
+    jobs write - on the PC they said 'No open paper trades' beside the real Paper book -
+    and four routes the page never called computed inline. Gone; the five that read what
+    the Windows tasks write stay."""
+    for fname in SECTIONS.values():
+        monkeypatch.setattr(kd, fname, lambda: {})
+    body = kd._build_all()
+    assert set(body) == set(SECTIONS) | {"ts"}
+    for gone in ("_live_markets_payload", "_paper_payload", "_cron_health_payload"):
+        assert not hasattr(kd, gone), gone
+    rules = {r.rule for r in kd.make_app().url_map.iter_rules()}
+    assert {"/", "/api/all"} <= rules
+    assert not rules & {"/api/live", "/api/paper", "/api/account", "/api/cron"}
+    page = kd._TEMPLATE
+    for panel in ("Cron Health", "All-up P&L", "Live Markets", "Open Paper Trades",
+                  "Per Asset", "Calibration", "Recent Settled", "launchd"):
+        assert panel not in page, panel
+    for panel in ("Account", "Trading status", "Paper book", "Shadow book", "Stage-0"):
+        assert "<h2>" + panel in page, panel

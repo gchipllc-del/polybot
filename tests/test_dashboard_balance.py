@@ -89,8 +89,7 @@ def test_a_request_never_waits_for_kalshi(kalshi):
 
 def test_one_signed_call_per_ttl_however_many_requests_and_rebuilds(kalshi, monkeypatch):
     assert _settled()["balance_dollars"] == 12345.67
-    for name in ("_live_markets_payload", "_paper_payload", "_cron_health_payload",
-                 "_stage0_payload", "_shadow_payload", "_trading_status_payload",
+    for name in ("_stage0_payload", "_shadow_payload", "_trading_status_payload",
                  "_paper_crypto_payload"):
         monkeypatch.setattr(kd, name, lambda: {})
     for _ in range(40):
@@ -186,14 +185,13 @@ def test_a_rebuild_reads_the_account_after_the_file_panels(monkeypatch):
     rebuild by 15 s. The panel is now a cache read, and the last one built - by then the
     fetch started at boot is in, so the first snapshot already carries the balance."""
     order = []
-    for key, name in (("live", "_live_markets_payload"), ("paper", "_paper_payload"),
-                      ("account", "_account_payload"), ("cron", "_cron_health_payload"),
+    for key, name in (("account", "_account_payload"),
                       ("stage0", "_stage0_payload"), ("shadow", "_shadow_payload"),
                       ("trading", "_trading_status_payload"),
                       ("paper_crypto", "_paper_crypto_payload")):
         monkeypatch.setattr(kd, name, lambda key=key: order.append(key) or {})
     body = kd._build_all()
-    assert order[-1] == "account" and len(order) == 8 and "account" in body
+    assert order[-1] == "account" and len(order) == 5 and "account" in body
 
 
 def test_both_pages_show_the_balance_with_its_age_as_text():
