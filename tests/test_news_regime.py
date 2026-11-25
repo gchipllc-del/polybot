@@ -774,3 +774,41 @@ def test_a_regime_row_is_never_glued_onto_a_torn_line(tmp_path):
     nr.run_once(NOW, feeds=[], fetch=lambda u: b"", calendar=[], spots={}, history=[],
                 ai=False, path=p, pause_s=0)
     assert [r["ts"] for r in nr.load_history(p)] == [NOW.isoformat()]
+
+
+# ── owner decision C: the volatility layer abstains on stale spot data ────────
+
+def _silent_for(ts, minutes):
+    """Ten calm days of 1-minute spots that stop `minutes` before `ts`."""
+    return [(t, s) for t, s in na._spots(ts, 10, 0) if t <= ts - minutes * 60]
+
+
+def test_spot_data_older_than_half_an_hour_is_no_vote_not_a_calm_market():
+    """news-health#6: with the collector silent for 3.5 h the layer still voted GOOD on
+    the old prices (it only needed 120 returns somewhere in its six hour-buckets), and a
+    run with every feed down recorded regime GOOD at full size on that vote alone - while
+    GOOD is supposed to need a LIVE layer. Now it abstains and says why."""
+    ts = NOW.timestamp()
+    for minutes in (35, 60, 210, 230):
+        v = nr.vol_vote({"BTC": _silent_for(ts, minutes)}, ts)
+        assert v["vote"] is None, (minutes, v)
+        assert v["why"].startswith(f"spot data {minutes} min old"), v["why"]
+    row = nr.run_once(NOW, feeds=[("A", "u1")], fetch=_dead, calendar=[],
+                      spots={"BTC": _silent_for(ts, 210)}, history=[], ai=False,
+                      path=Path(__import__("tempfile").mkdtemp()) / "r.jsonl", pause_s=0)
+    assert (row["regime"], row["mult"]) == (nr.UNKNOWN, 0.5)
+    assert row["v"] == nr.AGENT_VERSION == 2
+
+
+def test_fresh_spot_data_votes_exactly_as_before():
+    """The guard is the only change (no 60/dt weighting): on live data the reading, the
+    ratio and the vote are untouched, a series that went quiet does not silence one that
+    is live, and the registered thresholds stay as they were."""
+    ts = NOW.timestamp()
+    live = _silent_for(ts, 1)
+    r = nr.vol_reading(live, ts)
+    assert "stale_min" not in r and r["ratio"] is not None
+    assert nr.vol_vote({"BTC": live}, ts) == nr.vol_vote({"BTC": live, "ETH": _silent_for(ts, 90)}, ts)
+    assert nr.vol_vote({"BTC": na._spots(ts, 10, 6)}, ts)["vote"] == nr.CAUTIOUS
+    assert (nr.VOL_RATIO, nr.VOL_WINDOW_H, nr.VOL_HISTORY_DAYS, nr.VOL_DT_LO_S,
+            nr.VOL_DT_HI_S) == (1.5, 6, 14, 30.0, 180.0)

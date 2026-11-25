@@ -53,7 +53,7 @@ CALENDAR_PATH = Path(os.environ.get("NEWS_CALENDAR")
                      or (ROOT / "config" / "news_calendar.yaml"))
 STAGE0_LOG = Path(os.environ.get("STAGE0_LOG") or (ROOT / "data" / "stage0_crypto.jsonl"))
 
-AGENT_VERSION = 1
+AGENT_VERSION = 2            # 2 (2026-11-25): the volatility layer abstains on stale spots
 GOOD, CAUTIOUS, UNKNOWN = "good", "cautious", "unknown"
 SIZE_MULT = {GOOD: 1.0, CAUTIOUS: 0.5, UNKNOWN: 0.5}   # the video trader's half size
 STALE_AFTER_H = 3.0          # an hourly agent silent this long is not running
@@ -71,6 +71,11 @@ VOL_HISTORY_DAYS = 14
 VOL_MIN_HISTORY_H = 72       # three days of hourly windows before the vol vote counts
 VOL_RATIO = 1.5              # cautious when 6h realized vol > 1.5x its trailing median
 VOL_DT_LO_S, VOL_DT_HI_S = 30.0, 180.0   # a 1-minute return must span ~1 minute
+# Owner decision C (approved 2026-11-25, AGENT_VERSION 2): a data-integrity guard, not a
+# threshold. The layer needs 120 returns somewhere in its six hour-buckets and never
+# looked at how old the newest one was, so with the collector silent for up to 3.8 h it
+# still voted GOOD - and GOOD needs a LIVE layer. Spots older than this = abstain.
+VOL_STALE_S = 30 * 60
 AI_MODEL_ENV = "NEWS_AGENT_MODEL"   # which Claude model the AI vote uses - set in .env;
                                     # unset = the AI vote abstains, the rest still vote
 AI_EVERY_H = 6.0             # cost control: at most one billed AI call per 6h - a vote
@@ -518,6 +523,7 @@ def vol_reading(spots: list[tuple[float, float]], now_ts: float) -> dict | None:
     6-hour window over VOL_HISTORY_DAYS (hourly steps, trailing only)."""
     hour_r2: dict[int, float] = {}
     hour_n: dict[int, int] = {}
+    newest = None
     for (t0, s0), (t1, s1) in zip(spots, spots[1:]):
         dt = t1 - t0
         if not (VOL_DT_LO_S <= dt <= VOL_DT_HI_S) or s0 <= 0 or s1 <= 0:
@@ -528,7 +534,12 @@ def vol_reading(spots: list[tuple[float, float]], now_ts: float) -> dict | None:
         r = math.log(s1 / s0)
         hour_r2[h] = hour_r2.get(h, 0.0) + r * r
         hour_n[h] = hour_n.get(h, 0) + 1
+        newest = t1 if newest is None else max(newest, t1)
     now_h = int(now_ts // 3600)
+    if newest is not None and now_ts - newest > VOL_STALE_S:
+        # the collector stopped: old prices say nothing about the market now
+        return {"rv": None, "median": None, "ratio": None,
+                "stale_min": round((now_ts - newest) / 60.0)}
 
     def rv(end_h: int) -> float | None:
         r2 = sum(hour_r2.get(h, 0.0) for h in range(end_h - VOL_WINDOW_H + 1, end_h + 1))
@@ -556,7 +567,13 @@ def vol_vote(spots_by_series: dict[str, list], now_ts: float) -> dict:
             readings[series] = r
     usable = {s: r for s, r in readings.items() if r.get("ratio") is not None}
     if not usable:
-        why = "no recent spot data" if not readings else "vol history warming up"
+        stale = [r["stale_min"] for r in readings.values() if r.get("stale_min") is not None]
+        if not readings:
+            why = "no recent spot data"
+        elif len(stale) == len(readings):
+            why = f"spot data {min(stale)} min old - the collector is not writing"
+        else:
+            why = "vol history warming up"
         return {"vote": None, "why": why}
     worst_s, worst = max(usable.items(), key=lambda kv: kv[1]["ratio"])
     detail = {s: round(r["ratio"], 2) for s, r in usable.items()}
