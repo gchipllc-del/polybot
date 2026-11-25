@@ -142,13 +142,18 @@ class Follower:
                     break
                 remaining -= len(chunk)
                 pending += chunk
+                # walk the buffer with an index: re-slicing the rest of a 1 MB buffer
+                # after every line made one read of a log quadratic (3.5 s for 97 MB)
+                start = 0
                 while True:
-                    nl = pending.find(b"\n")
+                    nl = pending.find(b"\n", start)
                     if nl < 0:
                         break
-                    raw, pending = pending[:nl], pending[nl + 1:]
-                    self.offset += nl + 1
+                    raw = pending[start:nl]
+                    self.offset += nl + 1 - start
+                    start = nl + 1
                     yield raw.rstrip(b"\r").decode("utf-8", "replace")
+                pending = pending[start:]
             # whatever is left in `pending` is a torn line: not consumed, read again later
 
     def read_new(self) -> tuple[bool, list[str]]:

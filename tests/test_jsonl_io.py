@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -103,3 +104,20 @@ def test_follower_streams_lines_longer_than_a_chunk(tmp_path, monkeypatch):
     p = tmp_path / "l.jsonl"
     jio.append_lines(p, ["x" * 50, "y" * 3, "z" * 20])
     assert jio.Follower(p).read_new() == (True, ["x" * 50, "y" * 3, "z" * 20])
+
+
+def test_following_a_large_file_is_linear_not_quadratic(tmp_path):
+    """Each line used to re-slice the rest of its 1 MB read buffer, so one pass over a
+    log cost (lines per MB) x (1 MB): 3.5 s for the 97 MB collector log, 1.2 s for the
+    19 MB paper ledger. Indexing into the buffer reads either in about 0.1 s. 400,000
+    short lines took about 6 s before and 0.2 s now; the bound leaves room for a slow
+    machine."""
+    p = tmp_path / "big.jsonl"
+    p.write_bytes(b'{"i":1234567890123}\n' * 400_000)
+    f = jio.Follower(p)
+    t = time.perf_counter()
+    restarted, lines = f.poll()
+    n = sum(1 for _ in lines)
+    took = time.perf_counter() - t
+    assert restarted and n == 400_000 and f.offset == p.stat().st_size
+    assert took < 2.0, took
