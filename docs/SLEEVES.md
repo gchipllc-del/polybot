@@ -105,6 +105,41 @@ in an error naming that row until it is retired. `report` shows, per rule, how m
 positions were booked with no fill check (`ungated`) and how many duplicate close rows
 it left out of the scores.
 
+### A fill check that cannot be made books nothing (VERSION 3, 2026-11-25)
+
+Owner decision A. Until now a candidate whose order-book lookup failed (timeout, 429,
+5xx) was admitted "ungated". A strike the gate kept refusing for its thin book was looked
+up again every cycle, so the first lookup that failed booked it. A cycle in which the key
+file could not be read had no gate at all. Now:
+
+- a candidate that needs a fill check and cannot get one (the lookup failed, raised or
+  answered None; or the credentials are CONFIGURED but the key cannot be loaded or signed
+  with this cycle) is skipped for that cycle and asked about again the next one;
+- "configured" is read from the environment and `.env`: `KALSHI_API_KEY` or
+  `KALSHI_PRIVATE_KEY_PATH` set. Only a trader with neither set still books entries
+  without a check, counted as `ungated` as before;
+- open rows carry `v: 3`. Older rows keep their `v` and mean what they always meant.
+
+This changes what is recorded. Entries that used to be booked ungated after a failed
+lookup are not booked. Under a flaky endpoint some events are entered a cycle later, or
+on another strike of the same event whose book could be read. The heartbeat adds:
+
+| heartbeat key | meaning |
+|---|---|
+| `depth_errors` | candidates skipped this cycle because no fill check could be made |
+| `depth_error_streak` | cycles in a row that needed a check and made none (0 after a cycle with a good lookup, or one that needed none) |
+| `fill_gate` | `on` (lookups made), `off` (no credentials configured: ungated), `down` (configured but unusable this cycle) |
+| `version` | the trader's VERSION (3) |
+
+The cycle line shows `depth_errors=` / `depth_error_streak=` when they are not zero, the
+log gets one warning line a cycle, and `report` prints FILL CHECKS FAILING while the
+streak lasts. A key that is revoked, or an order-book payload the parser no longer reads,
+now shows up as "nothing booked, depth_error_streak rising" instead of everything being
+booked unchecked. **On the host:** after `git pull` and a restart of PolybotSleeves,
+`data\sleeve_paper_heartbeat.json` should show `"version": 3`, `"fill_gate": "on"` and
+`depth_error_streak` near 0. If `fill_gate` reads `down`, the key is not usable. If it
+reads `off`, the trader sees no credentials and is still booking ungated.
+
 ## Testing an outside method (e.g. a friend's 97-99c favorites)
 
 ```

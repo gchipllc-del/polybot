@@ -261,7 +261,8 @@ def test_report_says_how_many_duplicate_closes_it_left_out(paths, monkeypatch, c
 # ── the fill check, shown where verdicts are read ─────────────────────────────
 
 def test_report_shows_per_rule_how_many_positions_had_no_fill_check(paths, monkeypatch, capsys):
-    """An entry whose order-book lookup fails is admitted 'ungated', and sleeve verdicts
+    """An entry booked without a fill check is 'ungated' (since VERSION 3 only with no
+    credentials configured; before, also when a lookup failed), and sleeve verdicts
     count every trade - but `report` printed no ungated figure at all: a ledger with 231
     of 231 positions booked unchecked read like any other."""
     import lib.command_center as cc
@@ -276,12 +277,18 @@ def test_report_shows_per_rule_how_many_positions_had_no_fill_check(paths, monke
                 mk(f"{s}-E{i}-A", f"{s}-E{i}", 98, 97, closes_h=1 + i) for i in range(6)]}
         return {"market": {"result": "yes"}}
 
-    def depth(tk, side, price):                 # KXB's lookups fail: admitted, unchecked
+    def depth(tk, side, price):                 # KXB's lookups fail: skipped (VERSION 3)
         return None if tk.startswith("KXB") else 500.0
 
     s = sp.run_cycle(get, NOW, sp.RULES, sp.LEDGER, depth_fn=depth, regime_fn=lambda: GOOD,
                      heartbeat=None)
-    assert (s["opened"], s["ungated"]) == (12, 6)
+    assert (s["opened"], s["ungated"], s["depth_errors"]) == (6, 0, 6)
+    # ... and booked unchecked by a trader with no credentials configured at all, the one
+    # way an ungated position is still made (KXA's events are taken already)
+    monkeypatch.setattr(sp, "_default_depth_fn", lambda: None)
+    s = sp.run_cycle(get, NOW, sp.RULES, sp.LEDGER, regime_fn=lambda: GOOD, heartbeat=None,
+                     creds_fn=lambda: False)
+    assert (s["opened"], s["ungated"], s["depth_errors"]) == (6, 6, 0)
     s = sp.run_cycle(get, NOW + timedelta(hours=4, minutes=30), sp.RULES, sp.LEDGER,
                      depth_fn=depth, regime_fn=lambda: GOOD, heartbeat=None)
     assert s["closed"] == 8                      # four of each rule's six have settled

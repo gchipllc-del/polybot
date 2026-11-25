@@ -20,8 +20,11 @@ HOW IT TRADES - the house realism, shared code where it exists:
   * the fill gate: refuse when the captured order book has no liftable size behind the
     quote (shadow_book.liftable_depth - the parser fixed 2026-09-25); a sized order needs
     its whole size AT the ask, the price it is booked at (the book's one-tick skew
-    tolerance is for 1-lots only); entries whose depth lookup failed are admitted but
-    COUNTED as ungated, never hidden
+    tolerance is for 1-lots only). A fill check that cannot be made - the lookup failed,
+    or credentials are configured but cannot be used this cycle - skips the candidate for
+    this cycle (counted: depth_errors, depth_error_streak) and it is asked about again
+    next cycle (VERSION 3). Only a trader with NO credentials configured admits entries
+    without a check, COUNTED as ungated, never hidden
   * ONE bet per (event, rule): every strike of an event resolves on one outcome
   * the rule's own ORDER SIZE (10 contracts for every rule registered since sizes were
     stored): Kalshi rounds the fee per order UP to the cent, so a 1-lot at 99c pays a 1c
@@ -89,7 +92,10 @@ LOG = Path(os.environ.get("SLEEVE_PAPER_LOG") or (ROOT / "logs" / "sleeve_paper.
 CATALOG = Path(os.environ.get("SLEEVE_DIR") or (ROOT / "data" / "sleeves")) / "catalog.json"
 SCREEN = CATALOG.parent / "screen.json"
 
-VERSION = 2                # 2: sized orders need all n contracts AT the ask (2026-11-16)
+VERSION = 3                # 2: sized orders need all n contracts AT the ask (2026-11-16)
+# 3: a candidate whose fill check cannot be made (lookup failed, or credentials configured
+#    but unusable this cycle) is skipped and asked about next cycle, never booked
+#    ungated (owner decision A, 2026-11-25)
 CONTRACTS = 1             # the size of rules (and positions) from before sizes were stored
 NEW_RULE_CONTRACTS = 10   # stamped on every rule registered from now on - see contracts_of
 CYCLE_S = 120
@@ -438,6 +444,25 @@ def _default_depth_fn():
         return None
 
 
+# The variables lib/kalshi_auth reads. Set (in the environment or .env) = the owner has
+# configured credentials, whether or not the key can be loaded and used this cycle.
+CREDENTIAL_VARS = ("KALSHI_API_KEY", "KALSHI_PRIVATE_KEY_PATH")
+
+
+def credentials_configured() -> bool:
+    """Whether Kalshi credentials are CONFIGURED - read from the environment (after .env),
+    never from whether signing works right now. A key file that cannot be found or read
+    for one cycle used to leave that cycle with no depth function, and with no depth
+    function every candidate was admitted ungated (8 unfillable positions in one cycle in
+    the audit's run). Only a trader with no credentials configured at all trades ungated."""
+    try:
+        from lib.envload import load_env
+        load_env()
+    except Exception:  # noqa: BLE001 - an unreadable .env: the real environment decides
+        pass
+    return any(os.environ.get(k, "").strip() for k in CREDENTIAL_VARS)
+
+
 def _default_regime():
     try:
         import paper_trader
@@ -488,6 +513,10 @@ def cycle_line(s: dict) -> str:
         parts.append(f"poll_errors={s['poll_errors']}")
     if s.get("market_errors"):
         parts.append(f"market_errors={s['market_errors']}")
+    if s.get("depth_errors"):
+        parts.append(f"depth_errors={s['depth_errors']}")
+    if s.get("depth_error_streak"):
+        parts.append(f"depth_error_streak={s['depth_error_streak']}")
     if (s.get("overdue") or {}).get("n"):
         parts.append(f"overdue={s['overdue']['n']}")
     if s.get("took_s") is not None:
@@ -564,6 +593,14 @@ def _heartbeat_of(c: SimpleNamespace, now: datetime, state: dict, error: Excepti
     elif c.list_done:
         state["all_failed"] = state.get("all_failed", 0) + 1
     state["failed_cycles"] = state.get("failed_cycles", 0) + 1 if error is not None else 0
+    # consecutive cycles that needed a fill check and could make NONE: a revoked key or a
+    # changed order-book payload no longer books everything ungated - it books nothing,
+    # and this streak is what says so. A cycle that raised before it needed any check
+    # says nothing either way and leaves the streak as it was.
+    if c.depth_needed:
+        state["depth_streak"] = 0 if c.depth_ok else state.get("depth_streak", 0) + 1
+    elif error is None:
+        state["depth_streak"] = 0
     summary = {
         "ts": _iso(now),
         "rules": c.rules if c.rules is not None else prev.get("rules", 0),
@@ -581,6 +618,11 @@ def _heartbeat_of(c: SimpleNamespace, now: datetime, state: dict, error: Excepti
         "failed_cycles": state["failed_cycles"],
         "took_s": took_s,
         "bad_rules": c.bad_rules,
+        # ── added 2026-11-25 (VERSION 3): fill checks that could not be made ──
+        "depth_errors": c.depth_errors,
+        "depth_error_streak": state.get("depth_streak", 0),
+        "fill_gate": c.fill_gate,
+        "version": VERSION,
     }
     # absent = unknown: a cycle that died before it read the ledger, with no earlier
     # heartbeat to carry the figure over from
@@ -610,7 +652,8 @@ def _overdue(positions: dict, now_ts: float) -> dict:
 
 
 def _trade_and_settle(c: SimpleNamespace, get, now: datetime, rules_path: Path, ledger: Path,
-                      depth_fn, regime_fn, log: Path | None, state: dict) -> None:
+                      depth_fn, regime_fn, log: Path | None, state: dict,
+                      creds_fn=None) -> None:
     """The work of one cycle, up to (not including) the ledger append. Everything it
     decides or counts goes into `c` as it happens, so run_cycle can record the decided
     rows and say what happened even when this raises.
@@ -631,7 +674,14 @@ def _trade_and_settle(c: SimpleNamespace, get, now: datetime, rules_path: Path, 
     per_rule_open: dict[str, int] = {}
     for (_, rule) in live:
         per_rule_open[rule] = per_rule_open.get(rule, 0) + 1
-    depth_fn = _default_depth_fn() if depth_fn is None else depth_fn
+    # The fill gate: "on" = a depth function to ask; "off" = no credentials configured,
+    # candidates admitted ungated and counted as before; "down" = credentials configured
+    # but no depth function this cycle (key unreadable, signing unavailable) - every
+    # candidate that needs a fill check is a depth error and waits for the next cycle.
+    if depth_fn is None:
+        depth_fn = _default_depth_fn()
+        if depth_fn is None:
+            c.fill_gate = "down" if (creds_fn or credentials_configured)() else "off"
     regime = c.regime = (regime_fn or _default_regime)()
     new, skipped = c.new, c.skipped
 
@@ -680,7 +730,22 @@ def _trade_and_settle(c: SimpleNamespace, get, now: datetime, rules_path: Path, 
                     # the old probe.
                     probe = (cand["price"] if n == CONTRACTS
                              else round(cand["price"] - 0.01, 4))
-                    depth = depth_fn(tk, cand["side"], probe) if depth_fn else None
+                    depth = None
+                    if c.fill_gate != "off":
+                        # VERSION 3: a fill check that cannot be made is no fill check
+                        # passed. The candidate is skipped THIS cycle and asked about
+                        # again next cycle. Admitting it ungated let a strike the gate
+                        # had refused for its thin book in the moment one lookup errored.
+                        c.depth_needed += 1
+                        try:
+                            depth = (depth_fn(tk, cand["side"], probe)
+                                     if c.fill_gate == "on" else None)
+                        except Exception:  # noqa: BLE001 - a lookup that raised: failed
+                            depth = None
+                        if depth is None:
+                            c.depth_errors += 1
+                            continue
+                        c.depth_ok += 1
                     if depth is not None and depth < n:
                         skipped["no_depth"] = skipped.get("no_depth", 0) + 1
                         continue
@@ -700,6 +765,12 @@ def _trade_and_settle(c: SimpleNamespace, get, now: datetime, rules_path: Path, 
         time.sleep(SLEEP_S if get is _get else 0)
     c.list_done = True
     unhandled = c.market_errors
+    if c.depth_errors:                                 # ONE line a cycle, not one a lookup
+        why = ("credentials are configured but the depth lookup is unavailable (key file "
+               "unreadable or signing failed)" if c.fill_gate == "down"
+               else "the order-book lookup failed")
+        _say(f"[warn] {c.depth_errors} candidate(s) skipped, no fill check could be made: "
+             f"{why} - asked again next cycle", log)
 
     closes, first_failed = c.closes, None
     positions = list(live.items()) + [((e["ticker"], e["rule"]), e) for e in new]
@@ -772,7 +843,7 @@ def _trade_and_settle(c: SimpleNamespace, get, now: datetime, rules_path: Path, 
 def run_cycle(get=_get, now: datetime | None = None, rules_path: Path = RULES,
               ledger: Path = LEDGER, depth_fn=None, regime_fn=None,
               heartbeat: Path | None = HEARTBEAT, state: dict | None = None,
-              log: Path | None = None) -> dict:
+              log: Path | None = None, creds_fn=None) -> dict:
     """One pass: enter what the rules call for, settle what Kalshi has resolved, append
     both to the ledger, write the heartbeat, return it.
 
@@ -782,6 +853,11 @@ def run_cycle(get=_get, now: datetime | None = None, rules_path: Path = RULES,
                counted in it. Without one, each call counts from zero.
     log        also append this cycle's warnings to that file (main() passes LOG; tests
                and the selftest pass nothing and write nothing).
+    depth_fn   fn(ticker, side, price) -> contracts at the ask, or None when the lookup
+               failed. None (the default): build the production lookup; when there is
+               none, creds_fn (default credentials_configured) decides between "no
+               credentials" (admitted ungated, as always) and "configured but unusable
+               this cycle" (every candidate needing a fill check is skipped).
 
     The heartbeat is written by EVERY cycle, also one that raises: it then carries the
     exception text in `cycle_error` and every key it always had, and the cycle re-raises.
@@ -800,10 +876,12 @@ def run_cycle(get=_get, now: datetime | None = None, rules_path: Path = RULES,
     c = SimpleNamespace(new=[], closes=[], skipped={}, ungated=0, errors=0, poll_errors=0,
                         market_errors=0, first_skipped=None, bad_rules={},
                         rules=None, series=None, regime=None, rows=None, listed={},
-                        list_done=False, appended=False)
+                        list_done=False, appended=False, fill_gate="on", depth_needed=0,
+                        depth_ok=0, depth_errors=0)
     error: Exception | None = None
     try:
-        _trade_and_settle(c, get, now, rules_path, ledger, depth_fn, regime_fn, log, state)
+        _trade_and_settle(c, get, now, rules_path, ledger, depth_fn, regime_fn, log, state,
+                          creds_fn)
     except Exception as e:  # noqa: BLE001 - reported in the heartbeat, then re-raised
         error = e
     try:
@@ -1118,6 +1196,14 @@ def cmd_report() -> int:
               f"close with no yes/no result (the oldest:")
         print(f"{late.get('oldest')}, {late.get('oldest_h')} h). Each holds one of its rule's "
               f"{MAX_OPEN_PER_RULE} slots until Kalshi reports a result.")
+    if hb.get("depth_errors") or hb.get("depth_error_streak"):
+        print(f"FILL CHECKS FAILING: {hb.get('depth_errors', 0)} candidate(s) skipped in the "
+              f"last cycle because the order book could not be read; "
+              f"{hb.get('depth_error_streak', 0)} cycle(s) in a row with none read.")
+        print("Nothing is booked without a fill check while credentials are configured - check "
+              "the key (KALSHI_PRIVATE_KEY_PATH) and the orderbook endpoint.")
+    elif hb.get("fill_gate") == "off":
+        print("NO CREDENTIALS CONFIGURED: entries are booked without a fill check (ungated).")
     print()
     print(f"  {'rule':30} {'events':>6} {'WR':>6} {'net$':>9} {'c/ct':>6} "
           f"{'95% CI (c/ct)':>15} {'p':>6} {'ungated':>7}  verdict")
@@ -1160,10 +1246,10 @@ def cmd_report() -> int:
                 + sum(s_["n"] >= MIN_TESTABLE_EVENTS for s_ in extra))
     print("c/ct = cents per contract per event, after fees. p = the EXACT chance of a")
     print("record this good with no edge (a favorite that hasn't lost yet is not proof).")
-    print("ungated = positions booked with NO fill check: the order book could not be read")
-    print("(no credentials, or the lookup failed). They are admitted and counted, never")
-    print("hidden - and sleeve verdicts count them, so a rule whose ungated number is not")
-    print("small is partly judged on fills nobody checked the book for.")
+    print("ungated = positions booked with NO fill check. Since VERSION 3 (2026-11-25) only a")
+    print("trader with no credentials configured books them; before, a failed lookup did too.")
+    print("They are counted, never hidden - and sleeve verdicts count them, so a rule whose")
+    print("ungated number is not small is partly judged on fills nobody checked the book for.")
     print("Benjamini-Hochberg runs across ALL forward rules, the command center's family:")
     print("these, the retired rules' records and the crypto rules' fill-checked records -")
     print(f"{testable} rules with {MIN_TESTABLE_EVENTS}+ events now. Adding sleeves never "
@@ -1238,6 +1324,16 @@ def _selftest() -> int:
             tk = url.rsplit("/", 1)[-1]
             return {"market": {"ticker": tk, "result": "yes"}}
 
+        # VERSION 3: a fill check that cannot be made books nothing (asked again next
+        # cycle) - both rules on all three strikes, E1-B included: E1 was never taken
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            s = run_cycle(fake_get, now, rp, lp, depth_fn=lambda t, sd, p: None,
+                          regime_fn=lambda: {"regime": "good", "mult": 1.0}, heartbeat=None)
+        assert (s["opened"], s["ungated"], s["depth_errors"]) == (0, 0, 6), s
+        assert not _load_jsonl(lp) and s["version"] == VERSION == 3
+
         depth = {"KXINX-E2-A": 0}                    # E2's book is empty behind the quote
         s = run_cycle(fake_get, now, rp, lp, depth_fn=lambda t, sd, p: depth.get(t, 50),
                       regime_fn=lambda: {"regime": "cautious", "mult": 0.5}, heartbeat=None)
@@ -1279,8 +1375,6 @@ def _selftest() -> int:
         # the heartbeat says WHY a live trader is not trading: failed calls are counted
         # with their streak, and a cycle that raises still writes it - every key the
         # watchdog indexes, plus the exception
-        import contextlib
-        import io
         hb, st = Path(td) / "hb.json", {}
 
         def down(url, params=None):
