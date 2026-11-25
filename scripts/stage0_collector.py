@@ -39,7 +39,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:          # lib/ must resolve however this file was started
     sys.path.insert(0, str(ROOT))
 
-from lib.jsonl_io import append_lines  # noqa: E402 - needs ROOT on sys.path
+from lib.jsonl_io import Follower, append_lines  # noqa: E402 - needs ROOT on sys.path
 from lib.single_instance import AlreadyRunning, hold  # noqa: E402
 
 LOG = Path(os.environ.get("STAGE0_LOG") or (ROOT / "data" / "stage0_crypto.jsonl"))
@@ -198,23 +198,89 @@ def _mins_left(close_iso: str, now: datetime) -> float | None:
         return None
 
 
-def _seen_settles(path: Path) -> set:
-    """Tickers whose settlement is already in the log. This is the first thing every
-    cycle does, so it must survive a damaged file: undecodable bytes are replaced (the
-    line then fails json.loads and is skipped like a torn one) and a line that is JSON
-    but not a row is skipped too. One stray byte from a disk fault or another writer
-    used to raise here on every cycle and stop collection until a hand repair."""
-    if not path.exists():
-        return set()
-    seen = set()
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+def _settle_ticker(line: str):
+    """(True, ticker) if this line is a settle row, else (False, None). Only lines that
+    mention "settle" are parsed - however the row was written (with or without spaces).
+    Damage never raises: undecodable bytes were replaced on reading, and a line that
+    does not parse, or parses but is not a row, is simply not a settle row."""
+    if "settle" not in line:
+        return False, None
+    try:
+        d = json.loads(line)
+    except json.JSONDecodeError:
+        return False, None
+    if isinstance(d, dict) and d.get("t") == "settle":
+        return True, d.get("ticker")
+    return False, None
+
+
+class _SettledIndex:
+    """Tickers whose settlement is already in the log, kept for the life of the process.
+
+    Every cycle used to re-read and re-parse the whole log to learn this - 1.1 s and a
+    300 MB allocation a minute at 97 MB, 99.8% of the cycle, all of it before the first
+    request, so every row was stamped that much before its quote. Now the log is read
+    once and then only the bytes appended since (by this process or any other writer).
+
+    Rebuilt from the top whenever the file is not simply longer than before: shrunk,
+    replaced (the daily rotation does that), or rewritten in place (the bytes just
+    before where we stopped are checked each cycle). A last line still without its
+    newline is read too, into that cycle's answer only - the old full read saw it."""
+
+    MARK = 256
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._f = Follower(self.path)
+        self._mark = b""
+        self.seen: set = set()
+
+    def _read_at(self, start: int, n: int) -> bytes | None:
         try:
-            d = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(d, dict) and d.get("t") == "settle":
-            seen.add(d.get("ticker"))
-    return seen
+            with open(self.path, "rb") as f:
+                f.seek(start)
+                return f.read(n)
+        except OSError:
+            return None
+
+    def refresh(self) -> set:
+        off = self._f.offset
+        if off and self._mark and self._read_at(off - len(self._mark),
+                                                len(self._mark)) != self._mark:
+            self._f.rewind()
+        restarted, lines = self._f.poll()
+        if restarted:
+            self.seen = set()
+        for line in lines:
+            is_settle, tk = _settle_ticker(line)
+            if is_settle:
+                self.seen.add(tk)
+        off = self._f.offset
+        self._mark = ((self._read_at(max(0, off - self.MARK), min(off, self.MARK)) or b"")
+                      if off else b"")
+        try:
+            size = os.path.getsize(self.path)
+        except OSError:
+            size = off
+        if size > off:                                   # a torn (or newline-less) tail
+            tail = (self._read_at(off, min(size - off, 1 << 20)) or b"")
+            is_settle, tk = _settle_ticker(tail.decode("utf-8", "replace"))
+            if is_settle and tk not in self.seen:
+                return self.seen | {tk}
+        return self.seen
+
+
+_SETTLED: dict[str, _SettledIndex] = {}
+
+
+def _seen_settles(path: Path) -> set:
+    """Tickers whose settlement is already in the log (this process's index of it,
+    brought up to date). Callers must not change the set they are given."""
+    key = os.path.abspath(str(path))
+    idx = _SETTLED.get(key)
+    if idx is None:
+        idx = _SETTLED[key] = _SettledIndex(Path(path))
+    return idx.refresh()
 
 
 def run_cycle(get=_get, now: datetime | None = None, path: Path | None = None,
@@ -227,7 +293,8 @@ def run_cycle(get=_get, now: datetime | None = None, path: Path | None = None,
     if fetch_book is None:
         fetch_book = _default_book_fetcher()
     rows, n_obs, n_settle = [], 0, 0
-    seen = _seen_settles(p)
+    seen = _seen_settles(p)                    # read-only: this cycle's go in `logged`
+    logged: set = set()
 
     for series in SERIES:
         spot = fetch_spot(SPOT_SYMBOL[series], get=get)
@@ -256,10 +323,11 @@ def run_cycle(get=_get, now: datetime | None = None, path: Path | None = None,
         try:
             for m in fetch_settled(series, get=get):
                 tk = m.get("ticker")
-                if tk and tk not in seen and m.get("result") in ("yes", "no"):
+                if (tk and tk not in seen and tk not in logged
+                        and m.get("result") in ("yes", "no")):
                     rows.append({"t": "settle", "ts": now.isoformat(), "series": series,
                                  "ticker": tk, "result": m["result"]})
-                    seen.add(tk)
+                    logged.add(tk)
                     n_settle += 1
         except Exception as e:  # noqa: BLE001
             print(f"[warn] settle sweep failed for {series}: {e}")
@@ -270,19 +338,44 @@ def run_cycle(get=_get, now: datetime | None = None, path: Path | None = None,
     return {"obs": n_obs, "settles": n_settle}
 
 
+_REPORT_OBS_KEYS = ("t", "ticker", "mins_left", "yes_ask", "no_ask")
+
+
+def iter_rows(path: Path):
+    """Every parseable row of a log, streamed: one line in memory at a time, never the
+    whole file as objects (that was 1 GB for the hourly snapshot at 97 MB, 5 GB at
+    five times). The order book, stored last on each observation and about half its
+    bytes, is cut off before parsing whenever what the report reads survives the cut;
+    otherwise the whole line is parsed. Undecodable bytes are replaced; unparseable
+    lines are skipped. A missing file yields nothing."""
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return
+    with f:
+        for raw in f:
+            line = raw.decode("utf-8", "replace")
+            cut = line.find('"book"')
+            if cut > 0:
+                try:
+                    d = json.loads(line[:cut].rstrip().rstrip(",") + "}")
+                    if isinstance(d, dict) and all(k in d for k in _REPORT_OBS_KEYS):
+                        yield d
+                        continue
+                except json.JSONDecodeError:
+                    pass
+            try:
+                yield json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+
 def write_snapshot(path: Path | None = None, history: Path | None = None) -> None:
     """Append a compact snapshot of the current report to the trajectory history.
     Read-aid only — collection and the frozen verdict rule are untouched."""
     hp = history or HISTORY
     lp = path or LOG
-    rows = []
-    if lp.exists():
-        for line in lp.read_text(encoding="utf-8", errors="replace").splitlines():
-            try:
-                rows.append(json.loads(line))
-            except json.JSONDecodeError:
-                pass
-    rep = build_report(rows)
+    rep = build_report(iter_rows(lp))
     cells = []
     for (band, bucket), c in rep["table"].items():
         if c["n"]:
@@ -322,20 +415,26 @@ def kalshi_taker_fee(price: float) -> float:
     return math.ceil(0.07 * price * (1.0 - price) * 100) / 100.0
 
 
-def build_report(rows: list[dict]) -> dict:
-    """First-obs-per-(ticker,band) price vs settlement outcome, frozen buckets."""
-    settles = {r["ticker"]: r["result"] for r in rows if r.get("t") == "settle"}
-    # first observation per ticker per time band (entry realism: the price you SAW first)
+def build_report(rows) -> dict:
+    """First-obs-per-(ticker,band) price vs settlement outcome, frozen buckets.
+    `rows`: any iterable of rows, read once (a list, or iter_rows() streaming a log)."""
+    settles: dict = {}
+    # first observation per ticker per time band (entry realism: the price you SAW first);
+    # only the two prices the join reads are kept, not the row with its order book
     first: dict[tuple, dict] = {}
     for r in rows:
-        if r.get("t") != "obs" or r.get("mins_left") is None:
+        t = r.get("t")
+        if t == "settle":
+            settles[r["ticker"]] = r["result"]
+            continue
+        if t != "obs" or r.get("mins_left") is None:
             continue
         band = next((b[2] for b in TIME_BANDS if b[0] <= r["mins_left"] < b[1]), None)
         if band is None:
             continue
         key = (r["ticker"], band)
         if key not in first:
-            first[key] = r
+            first[key] = {"yes_ask": r.get("yes_ask"), "no_ask": r.get("no_ask")}
 
     def bucket_of(price_c: float):
         return next((f"{lo:02d}-{hi:02d}c" for lo, hi in BUCKETS
@@ -582,14 +681,7 @@ def main() -> int:
         print(f"obs={c['obs']} new_settles={c['settles']} -> {LOG}")
         return 0
     if cmd == "report":
-        rows = []
-        if LOG.exists():
-            for line in LOG.read_text(encoding="utf-8", errors="replace").splitlines():
-                try:
-                    rows.append(json.loads(line))
-                except json.JSONDecodeError:
-                    pass
-        print_report(build_report(rows))
+        print_report(build_report(iter_rows(LOG)))
         return 0
     if cmd == "trend":
         print_trend()

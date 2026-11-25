@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import stage0_collector as s0  # noqa: E402
 from lib import single_instance as si  # noqa: E402
+from lib.jsonl_io import append_lines  # noqa: E402
 
 T0 = datetime(2026, 11, 25, 12, 0, 20, tzinfo=timezone.utc)
 CLOSE = datetime(2026, 11, 25, 12, 15, tzinfo=timezone.utc)
@@ -360,3 +361,101 @@ def test_the_collector_only_measures_the_clock_it_never_corrects_its_rows(sample
         pytest.approx(14 + 40 / 60)] * 2
     assert abs(s0.clock_skew_since(0.0) - 3600) < 1.1
     assert len(samples) == 6          # 2 series x 3 Kalshi calls; Coinbase's 2 leave none
+
+
+# ── the log is read once per process, then only what was appended ─────────────
+
+class CountingJson:
+    def __init__(self):
+        self.loads_calls = 0
+
+    def loads(self, s, *a, **k):
+        self.loads_calls += 1
+        return json.loads(s, *a, **k)
+
+    def __getattr__(self, name):
+        return getattr(json, name)
+
+
+def old_history(n):
+    """n settled markets and their observations, as the collector logs them (book too)."""
+    rows = []
+    for i in range(n):
+        tk = f"KXBTC15M-OLD{i}-15"
+        rows.append({"t": "obs", "ts": "2026-10-01T00:00:00+00:00", "series": "KXBTC15M",
+                     "ticker": tk, "mins_left": 1.0, "yes_ask": 0.85, "no_ask": 0.17,
+                     "spot": 1.0, "book": {"orderbook_fp": {"yes_dollars": [["0.8", "9"]]}}})
+        rows.append({"t": "settle", "ts": "2026-10-01T00:16:00+00:00", "series": "KXBTC15M",
+                     "ticker": tk, "result": "yes" if i % 3 else "no"})
+    return rows
+
+
+def full_scan(path):
+    """What the old per-cycle read computed: every settle ticker in the whole file."""
+    seen = set()
+    for line in path.read_bytes().decode("utf-8", "replace").splitlines():
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(d, dict) and d.get("t") == "settle":
+            seen.add(d.get("ticker"))
+    return seen
+
+
+def test_a_cycle_parses_only_what_was_appended_since_the_last(tmp_path, monkeypatch):
+    """Every cycle re-read and re-parsed the whole log to learn which settlements were
+    already logged: 1.1 s and 300 MB a minute at 97 MB, before the first request."""
+    p = tmp_path / "s0.jsonl"
+    append_lines(p, [json.dumps(r) for r in old_history(3000)])
+    counting = CountingJson()
+    monkeypatch.setattr(s0, "json", counting)
+    collect(p, 0.55, 0)
+    assert counting.loads_calls <= 3000 + 10         # settle lines only, once
+    counting.loads_calls = 0
+    assert collect(p, 0.55, 1, [("KXBTC15M-OLD7-15", "yes")]) == {"obs": 2, "settles": 0}
+    assert counting.loads_calls < 10                 # this cycle's appended rows only
+
+
+def test_the_kept_settle_index_always_equals_a_full_scan(tmp_path):
+    p = tmp_path / "s0.jsonl"
+    append_lines(p, [json.dumps(r) for r in old_history(20)])
+    assert s0._seen_settles(p) == full_scan(p)
+    # another writer (a `once` run by hand): seen from its appended bytes, spaces and all
+    with open(p, "ab") as f:
+        f.write(b'{"t": "settle", "ticker": "BY-HAND-1", "result": "no"}\n')
+    assert "BY-HAND-1" in s0._seen_settles(p) and s0._seen_settles(p) == full_scan(p)
+    # a settle row that lost only its newline is whole: the full read saw it
+    with open(p, "ab") as f:
+        f.write(b'{"t":"settle","ticker":"KXBTC15M-NO-NEWLINE","result":"yes"}')
+    assert s0._seen_settles(p) == full_scan(p)
+    assert collect(p, 0.55, 0, [("KXBTC15M-NO-NEWLINE", "yes")])["settles"] == 0
+    assert collect(p, 0.55, 1, [("KXBTC15M-NEW-15", "no")])["settles"] == 1
+    assert s0._seen_settles(p) == full_scan(p)
+    # rewritten in place, longer (a hand repair): the old position means nothing now
+    text = p.read_text(encoding="utf-8").replace("OLD3-15", "OLD3-15-REPAIRED")
+    with open(p, "r+", encoding="utf-8") as f:
+        f.write(text)
+    assert s0._seen_settles(p) == full_scan(p)
+    # shrunk, then replaced by another file (what the daily rotation does)
+    p.write_bytes(b"".join(p.read_bytes().splitlines(keepends=True)[:7]))
+    assert s0._seen_settles(p) == full_scan(p)
+    other = tmp_path / "other.jsonl"
+    append_lines(other, [json.dumps(r) for r in old_history(2)])
+    os.replace(other, p)
+    assert s0._seen_settles(p) == full_scan(p) == {"KXBTC15M-OLD0-15", "KXBTC15M-OLD1-15"}
+
+
+def test_the_snapshot_and_report_stream_the_log_with_the_same_answer(tmp_path):
+    """The hourly snapshot held every row as a dict (1 GB at 97 MB). The report is now
+    built in one pass over streamed rows, and must equal the in-memory answer."""
+    p = tmp_path / "s0.jsonl"
+    rows = old_history(50)
+    rows.insert(3, {"book": {"x": 1}, "t": "obs", "ticker": "KXBTC15M-OLD1-15",
+                    "mins_left": 5.0, "yes_ask": 0.33, "no_ask": 0.69})   # book first
+    append_lines(p, [json.dumps(r) if i % 2 else json.dumps(r, separators=(",", ":"))
+                     for i, r in enumerate(rows)] + ["not json", '{"t":"obs","book":'])
+    want = s0.build_report(rows)
+    assert s0.build_report(iter(rows)) == want                # any iterable, read once
+    assert s0.build_report(s0.iter_rows(p)) == want
+    assert want["joined"] == 51

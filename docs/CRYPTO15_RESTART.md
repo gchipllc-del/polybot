@@ -141,3 +141,10 @@ the old code would have written.
   ledger byte-identical. The collector still sweeps every cycle (its settle rows feed the
   dashboard and diagnostics). On the host the heartbeat's `errors` may now read lower
   when nothing is open: those were sweeps that no longer happen.
+- **Collector reads its log once per process** (crypto-trader#2). The set of settled
+  tickers already logged is built once at start and then fed only appended bytes
+  (rebuilt if the file shrinks, is replaced or is edited in place); `snapshot` and
+  `report` stream the log instead of holding it as objects. On a 97 MB log: 1.0-1.2 s and
+  210 MB per cycle before, 0.2 ms after (0.17 s at start); snapshot 5.7 s and 980 MB
+  before, 1.3 s and 29 MB after, with an identical report. Rows are now stamped about a
+  second closer to the quotes they hold.
