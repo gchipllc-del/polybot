@@ -37,14 +37,23 @@ def _hermetic(tmp_path, monkeypatch):
     monkeypatch.setattr(pt, "_rules",
                         lambda: (list(sb.RULES), sb.BANDS, sb.kalshi_taker_fee))
     monkeypatch.setattr(s0, "LOG", tmp_path / "no_stage0.jsonl")
+    monkeypatch.setattr(pt, "_STRANDED_RETRY", {})
     monkeypatch.setitem(CLOCK, "now", T0)
     monkeypatch.setattr(pt, "_now_iso", lambda: CLOCK["now"].isoformat())
 
 
-def exchange(yes_ask, close=CLOSE, settled=()):
-    """One market per series per window, the live venue's shape."""
+def exchange(yes_ask, close=CLOSE, settled=(), lookup=None, historical=None):
+    """One market per series per window, the live venue's shape. lookup / historical:
+    {ticker: result} served by GET /markets/{ticker} and /historical/markets/{ticker};
+    a ticker in neither answers 404, as Kalshi does."""
     def get(url, params=None):
         params = params or {}
+        if "/markets/" in url:
+            tk = url.rsplit("/", 1)[1]
+            table = historical if "/historical/" in url else lookup
+            if table is None or tk not in table:
+                raise ConnectionError(f"404 Client Error: Not Found for url: {url}")
+            return {"market": {"ticker": tk, "result": table[tk]}}
         if url.endswith("/events"):
             return {"events": [{"event_ticker": "EV-" + params["series_ticker"]}]}
         if url.endswith("/markets") and "event_ticker" in params:
@@ -219,7 +228,8 @@ def test_a_completed_cycle_leaves_a_heartbeat_with_its_counters(tmp_path):
     assert got == {"ts": T0.isoformat(), "took_s": c["took_s"], "opened": 2, "closed": 0,
                    "open_now": 2, "skipped": {}, "ungated": 0, "errors": 0,
                    "last_error": None, "clock_skew_s": None,
-                   "overdue": {"n": 0, "oldest": None, "oldest_h": None}}
+                   "overdue": {"n": 0, "oldest": None, "oldest_h": None},
+                   "stranded_settled": 0, "strategy_version": 5}
     assert sorted(lag) == ["KXBTC15M", "KXETH15M"]
     assert isinstance(got["took_s"], float) and 0 <= got["took_s"] < 5
     assert [f.name for f in hb.parent.iterdir()] == [hb.name]      # no temp file left
@@ -238,7 +248,7 @@ def test_a_trader_whose_every_request_fails_no_longer_looks_like_a_quiet_market(
     """The cycle completes, raises nothing and writes no ledger row - on disk it was
     indistinguishable from a healthy trader with nothing to do, for as long as it lasted."""
     p, hb = tmp_path / "paper.jsonl", tmp_path / "hb.json"
-    pt._append([stranded(0, 0.2)], p)                # closed 12 min ago: the sweep runs
+    pt._append([stranded(0, 0.1)], p)                # closed 6 min ago: the sweep runs
     before = p.read_bytes()
     c = cycle(p, 0.55, get=dead, heartbeat=hb)
     assert (c["opened"], c["closed"], c["open_now"]) == (0, 0, 1)
@@ -476,22 +486,106 @@ def test_overdue_counts_open_positions_more_than_an_hour_past_their_close():
     assert pt.overdue_positions(odd, T0) == {"n": 1, "oldest": "D", "oldest_h": 5.0}
 
 
-def test_stranded_positions_show_in_the_heartbeat_and_nothing_else_changes(tmp_path):
+def test_stranded_positions_kalshi_will_not_answer_for_still_show_in_the_heartbeat(
+        tmp_path):
     """After an outage longer than the settled sweep reaches back (200 markets = 50 h)
-    the open positions are never offered a result again. They kept all 8 slots, the
-    trader opened nothing, and no file said so. Now the heartbeat does. DETECTION ONLY:
-    they stay open and still hold their slots exactly as before."""
+    the open positions are never offered a result again. Since v5 each is looked up
+    directly; one Kalshi answers nothing for stays open, holds its slot, and is counted
+    as overdue - nothing is ever voided or guessed."""
     p, hb = tmp_path / "paper.jsonl", tmp_path / "hb.json"
     rows = [stranded(i, 66.0 + i) for i in range(8)]
     pt._append(rows, p)
     before = p.read_bytes()
-    c = cycle(p, 0.55, heartbeat=hb)
+    c = cycle(p, 0.55, heartbeat=hb)                 # every lookup: 404, live and historical
     assert (c["opened"], c["closed"], c["open_now"]) == (0, 0, 8)
     assert c["skipped"] == {"max_concurrent": 2}     # the cap still counts them
     assert p.read_bytes() == before                  # not settled, not voided, not touched
+    assert c["errors"] == 16 and c["stranded_settled"] == 0
     assert heartbeat_of(hb)["overdue"] == {
         "n": 8, "oldest": "KXBTC15M-OLD7-15", "oldest_h": 73.0}
     assert c["overdue"] == heartbeat_of(hb)["overdue"]
+
+
+def test_stranded_positions_are_settled_from_their_own_market(tmp_path):
+    """Owner decision B (strategy v5): the 8 positions open when the PC went off for 66+
+    hours are scored with their true results and give their slots back, so the trader
+    trades again from the next cycle on (a cycle opens before it settles, as always).
+    Before, they held all 8 slots indefinitely."""
+    p, hb = tmp_path / "paper.jsonl", tmp_path / "hb.json"
+    pt._append([stranded(i, 66.0 + i) for i in range(8)], p)
+    results = {f"KXBTC15M-OLD{i}-15": ("yes" if i % 2 else "no") for i in range(8)}
+    c = cycle(p, 0.55, heartbeat=hb, get=exchange(0.55, lookup=results))
+    assert (c["opened"], c["closed"], c["open_now"]) == (0, 8, 0)
+    assert c["skipped"] == {"max_concurrent": 2}     # still full when this cycle opened
+    assert c["stranded_settled"] == 8 and c["errors"] == 0
+    rows = pt._load(p)
+    closes = [r for r in rows if r.get("t") == "close"]
+    assert [(r["ticker"], r["result"]) for r in closes] == sorted(
+        results.items(), key=lambda kv: int(kv[0].split("OLD")[1].split("-")[0]))
+    assert all(r["via"] == "market_lookup" and r["v"] == 5 for r in closes)
+    assert closes[1]["won"] and closes[1]["pnl"] == round(0.45 - 0.02, 4)
+    assert closes[0]["pnl"] == round(-0.55 - 0.02, 4)
+    got = heartbeat_of(hb)
+    assert got["stranded_settled"] == 8 and got["strategy_version"] == 5
+    assert got["overdue"]["n"] == 0
+    # the next cycle trades again, and asks for no market: nothing is overdue any more
+    asked = []
+
+    def spy(url, params=None):
+        asked.append(url)
+        return exchange(0.55)(url, params)
+    assert cycle(p, 0.55, 1, get=spy)["opened"] == 2
+    assert not [u for u in asked if "/markets/" in u]
+    assert [r["v"] for r in pt._load(p)[-2:]] == [5, 5]   # entries of this code: v5
+
+
+def test_a_market_past_the_historical_cutoff_is_read_from_the_historical_endpoint(
+        tmp_path):
+    p = tmp_path / "paper.jsonl"
+    pt._append([stranded(0, 24 * 120.0)], p)         # four months old: gone from /markets
+    c = cycle(p, 0.55, get=exchange(0.55, historical={"KXBTC15M-OLD0-15": "yes"}))
+    assert c["stranded_settled"] == 1 and c["errors"] == 1     # the live 404, counted
+    close = [r for r in pt._load(p) if r.get("t") == "close"][0]
+    assert close["result"] == "yes" and close["via"] == "market_lookup"
+
+
+def test_an_unanswered_market_is_asked_less_and_less_often_not_every_minute(tmp_path):
+    """Up to 8 failing lookups every minute forever was the fix risk. Retries back off
+    1, 2, 4 ... minutes, then at most once an hour per market."""
+    p, asked = tmp_path / "paper.jsonl", []
+    pt._append([stranded(0, 70.0)], p)
+
+    def spy(url, params=None):
+        if url.endswith("/markets/KXBTC15M-OLD0-15") and "/historical/" not in url:
+            asked.append(url)
+        return exchange(0.55)(url, params)
+    for minute in range(180):
+        cycle(p, 0.55, minute, get=spy, depth_fn=lambda t, s, pr: 0.0)   # opens nothing
+    assert 6 <= len(asked) <= 10, len(asked)          # 0,1,3,7,15,31,63,123 (+-1 each)
+    assert len(pt._load(p)) == 1                      # still open: nothing guessed
+
+
+def test_a_result_that_is_neither_yes_nor_no_stays_open_and_is_reported(tmp_path):
+    p, hb = tmp_path / "paper.jsonl", tmp_path / "hb.json"
+    pt._append([stranded(0, 70.0)], p)
+    c = cycle(p, 0.55, heartbeat=hb,
+              get=exchange(0.55, lookup={"KXBTC15M-OLD0-15": "void"}))
+    assert c["stranded_settled"] == 0 and c["open_now"] == 3
+    assert heartbeat_of(hb)["unresolved"] == {"KXBTC15M-OLD0-15": "void"}
+
+
+def test_a_lookup_answer_of_any_shape_never_fails_the_cycle(tmp_path):
+    p = tmp_path / "paper.jsonl"
+    pt._append([stranded(0, 70.0), stranded(1, 70.0)], p)
+
+    def odd(url, params=None):
+        if url.endswith("/markets/KXBTC15M-OLD0-15"):
+            return ["not", "a", "market"]
+        if url.endswith("/markets/KXBTC15M-OLD1-15"):
+            return {"market": None}
+        return exchange(0.55)(url, params)
+    c = cycle(p, 0.55, get=odd)
+    assert c["opened"] == 2 and c["stranded_settled"] == 0 and c["open_now"] == 4
 
 
 def test_a_late_position_that_settles_this_cycle_is_not_overdue(tmp_path):
@@ -561,7 +655,7 @@ def test_counting_a_failed_request_never_replaces_its_error(tmp_path, monkeypatc
             raise ConnectionError("down")
         return exchange(0.55)(url, params)
     p = tmp_path / "paper.jsonl"
-    pt._append([stranded(0, 0.2)], p)                # near its close: the sweep runs
+    pt._append([stranded(0, 0.1)], p)                # near its close: the sweep runs
     c = cycle(p, 0.55, get=sweep_down)
     assert seen == ["ConnectionError", "ConnectionError"]
     assert c["opened"] == 2 and c["errors"] == 2 and c["last_error"] == "request failed"
@@ -708,6 +802,9 @@ class World:
             return {"markets": [{"ticker": self.ticker(s, close), "floor_strike": 1.0,
                                  "close_time": close.isoformat(), "yes_ask_dollars": ya,
                                  "no_ask_dollars": round(1.02 - ya, 2)}]}
+        if "/markets/" in url:
+            self.calls["lookup"] = self.calls.get("lookup", 0) + 1
+            raise AssertionError(url)
         if url.endswith("/markets"):
             self.calls["settled"] += 1
             out, close = [], self.close_of(self.t) - timedelta(minutes=15)
@@ -754,6 +851,7 @@ def test_the_skipped_lookups_and_sweeps_leave_the_ledger_byte_identical(tmp_path
     # settle nothing either way)
     assert new["settled"] < old["settled"] * 0.6, (old, new)
     assert new["orderbook"] < old["orderbook"] * 0.7, (old, new)
+    assert "lookup" not in new                       # in normal running: no lookups
 
 
 def test_a_held_market_is_not_looked_up_again(tmp_path):

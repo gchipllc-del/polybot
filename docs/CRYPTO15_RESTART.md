@@ -148,3 +148,26 @@ the old code would have written.
   210 MB per cycle before, 0.2 ms after (0.17 s at start); snapshot 5.7 s and 980 MB
   before, 1.3 s and 29 MB after, with an identical report. Rows are now stamped about a
   second closer to the quotes they hold.
+- **Stranded positions are settled from their own market — STRATEGY_VERSION 5**
+  (crypto-trader#1, owner decision B, approved 2026-11-25; **changes what is
+  recorded**). The settled sweep only sees the newest 200 markets per series (about 50
+  hours), so after a longer outage the positions open at the stop were never scored and
+  held their slots for good (at 8, nothing was traded again). Now each open position
+  the sweep did not cover, whose window closed more than 10 minutes ago, is looked up
+  with `GET /markets/{ticker}` (public), falling back to `/historical/markets/{ticker}`
+  when that request fails (Kalshi serves markets older than its historical cutoff only
+  there). One lookup per market per cycle at most, each in its own try; a market that
+  settles nothing is retried after 1, 2, 4 ... minutes, then hourly. A result that is
+  neither yes nor no stays open and shows as `unresolved` in the heartbeat (an owner rule
+  is needed for it). What the record gains: those positions close with their true
+  results (close rows carry `"via": "market_lookup"` and `"v": 5`), the slots come back,
+  and the entries that follow differ from what a stuck trader would have taken; every
+  new entry is stamped `v: 5` (vol_replay and the command center count v5 with the v4
+  fill-gated era - the gate is unchanged). In a simulated day without an outage the
+  ledger is identical to v4 apart from the stamp and no lookup is made; across a
+  66-hour outage v4 stranded all 8 slots (346 bets in two days) while v5 made 2 lookups
+  and kept trading (1,357). The heartbeat gains `stranded_settled` and
+  `strategy_version`. **Host check:** after the restart, `py scripts\paper_trader.py
+  report` should list no open position more than an hour past its window; to see what
+  the lookup returns for one market, `py scripts\paper_trader.py lookup <TICKER>`
+  (confirms the historical endpoint's answer for an old ticker too).

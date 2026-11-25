@@ -22,6 +22,7 @@ order path stays closed until an out-of-sample rule earns it.
   py scripts/paper_trader.py cycle      # one pass (open + settle)
   py scripts/paper_trader.py run        # loop every 60s
   py scripts/paper_trader.py report
+  py scripts/paper_trader.py lookup TICKER   # what the stranded-settle lookup sees
   py scripts/paper_trader.py selftest
 
 `run` and `cycle` are single-instance: while one is alive a second prints "not starting"
@@ -77,16 +78,36 @@ MAX_PER_WINDOW = 1
 # parser fixed, unfillable quotes are refused again ("no_depth"), so the v4 record
 # answers the fill-realism question the v2 record structurally could not. This is a
 # REALISM change, not an edge change: no rule, band, or threshold moved.
-STRATEGY_VERSION = 4
+# 2026-11-25 STRANDED SETTLEMENT (strategy v5; owner decision B, approved 2026-11-25).
+# The settle step only saw the newest 200 settled markets per series (about 50 hours),
+# so after a longer outage the positions open at the stop were never offered a result:
+# never scored, and holding MAX_CONCURRENT slots for good (at 8, the trader opened
+# nothing, indefinitely). Now each open position the sweep did not cover, whose window
+# closed more than STRANDED_LOOKUP_AFTER_MIN ago, is settled from a direct lookup of
+# its own market. That changes the record: those positions close with their true
+# results (the close row carries "via": "market_lookup") and the freed slots change
+# which later entries are taken - so entries from this code carry v=5.
+STRATEGY_VERSION = 5
 CYCLE_S = 60
 START_BANKROLL = 500.0     # paper only, for a readable equity number
 # A 15-minute market has its result within minutes of its close. A position still open
 # an hour past it is not waiting, it is STRANDED: the settle step only sees the newest
 # 200 settled markets per series (about 50 hours), so after a longer outage the result
 # is never offered again, and the position holds one of the MAX_CONCURRENT slots for
-# good. The heartbeat counts them so the watchdog can say so; settling them is a
-# separate, owner-approved change (it alters which later entries are taken).
+# good. The heartbeat counts them so the watchdog can say so. Since v5 they are settled
+# by a direct lookup of their market (STRANDED_LOOKUP_AFTER_MIN below), so a position
+# counted here is one Kalshi has not given a yes/no result for even when asked directly.
 OVERDUE_AFTER_H = 1.0
+# A position the settled sweep did not cover, whose window closed more than this long
+# ago, is looked up directly (GET /markets/{ticker}, public - the request the sleeve
+# trader already makes on the host). In normal running the sweep has settled it within
+# a couple of minutes, so this is for what the sweep can no longer reach.
+STRANDED_LOOKUP_AFTER_MIN = 10
+# A lookup that settles nothing (failed, not yet settled, or a result that is neither
+# yes nor no) is retried after 1, 2, 4 ... minutes, at most once an hour per market -
+# never every minute for good, which is what a market past Kalshi's historical cutoff
+# would otherwise cost.
+STRANDED_RETRY_MAX_MIN = 60
 # The settled sweep runs only once some position is within this of its window's close
 # (the close worked out from its entry row). Entries are stamped after the cycle's
 # clock reading, by up to that cycle's own duration, so the lead keeps the sweep from
@@ -364,6 +385,65 @@ def evaluate_market(m: dict, mins_left: float, rules, bands, fee_fn,
     return out
 
 
+_STRANDED_RETRY: dict[str, tuple] = {}   # ticker -> (not before, failures so far)
+
+
+def lookup_result(ticker: str, get) -> tuple:
+    """(result, where) for one market straight from Kalshi: the public market endpoint
+    first; if that request fails (Kalshi serves markets settled before its 'historical
+    cutoff' only from /historical/markets), the historical one. result is Kalshi's own
+    field as given ('' while unsettled), or None when neither request answered. Every
+    request goes through `get`, so a failure is counted with the cycle's others; none
+    can raise out of here."""
+    import stage0_collector as s0
+    for where, url in (("live", f"{s0.KALSHI}/markets/{ticker}"),
+                       ("historical", f"{s0.KALSHI}/historical/markets/{ticker}")):
+        try:
+            d = get(url)
+        except Exception:  # noqa: BLE001 - counted by the caller's get; try the next
+            continue
+        try:
+            m = d.get("market", d) or {}
+            return m.get("result"), where
+        except Exception:  # noqa: BLE001 - an answer of an unexpected shape
+            return None, where
+    return None, None
+
+
+def _settle_stranded(holding: dict, covered: dict, at: datetime, get) -> tuple:
+    """Direct lookups for the positions the sweep could not settle: open, not in its
+    results, window closed more than STRANDED_LOOKUP_AFTER_MIN before `at`. At most one
+    lookup per market (rules sharing a market share it), each in its own try, and a
+    market that settles nothing waits longer each time (_STRANDED_RETRY).
+    Returns ({ticker: 'yes'|'no'}, {ticker: other result}) - the second needs an owner
+    rule and stays open."""
+    found, odd, tried = {}, {}, set()
+    for (ticker, _rule), pos in holding.items():
+        if ticker in covered or ticker in tried:
+            continue
+        close = _window_close(pos)
+        if close is None or at < close + timedelta(minutes=STRANDED_LOOKUP_AFTER_MIN):
+            continue
+        wait = _STRANDED_RETRY.get(ticker)
+        if wait is not None and at < wait[0]:
+            continue
+        tried.add(ticker)
+        try:
+            res, _where = lookup_result(ticker, get)
+        except Exception:  # noqa: BLE001 - one market must never fail the cycle
+            res = None
+        if res in ("yes", "no"):
+            found[ticker] = res
+            _STRANDED_RETRY.pop(ticker, None)
+            continue
+        if res:
+            odd[ticker] = str(res)[:40]
+        fails = (wait[1] if wait else 0) + 1
+        delay = min(2 ** (fails - 1), STRANDED_RETRY_MAX_MIN)
+        _STRANDED_RETRY[ticker] = (at + timedelta(minutes=delay), fails)
+    return found, odd
+
+
 def _window_close(pos: dict) -> datetime | None:
     """When this position's market closed, from its own entry row: the entry stamp plus
     the minutes that were left at that moment. None if the row carries neither."""
@@ -631,7 +711,20 @@ def run_cycle(get=None, now=None, path: Path | None = None, depth_fn=None,
                         results[m.get("ticker")] = m["result"]
             except Exception as e:  # noqa: BLE001
                 print(f"[warn] settle sweep failed {series}: {e}")
-    closes = _settle_open(holding, results)
+    # positions the sweep cannot reach any more (owner decision B, strategy v5)
+    try:
+        direct, unresolved = _settle_stranded(
+            holding, results, now + timedelta(seconds=time.monotonic() - t_clock), get)
+    except Exception as e:  # noqa: BLE001 - never worse than not looking
+        print(f"[warn] stranded lookup failed: {e}")
+        direct, unresolved = {}, {}
+    closes = _settle_open(holding, {**results, **direct})
+    stranded_settled = 0
+    for c in closes:
+        if c["ticker"] in direct:
+            c["via"] = "market_lookup"          # settled outside the sweep: marked
+            c["v"] = STRATEGY_VERSION
+            stranded_settled += 1
     new_rows.extend(closes)
     _append(new_rows, p)
     still_open = _ledger(p).live                 # the ledger as it now stands on disk
@@ -641,13 +734,18 @@ def run_cycle(get=None, now=None, path: Path | None = None, depth_fn=None,
                "errors": len(errs), "last_error": errs[-1] if errs else None,
                "clock_skew_s": _clock_skew(s0, t_start), "quote_lag_s": quote_lag,
                "overdue": _overdue(still_open, now),
+               "stranded_settled": stranded_settled, "unresolved": unresolved,
                "took_s": round(time.monotonic() - t_start, 3)}
     if heartbeat is not None:           # after the ledger, and never able to fail a cycle
         hb = {"ts": _utc_iso(now), "took_s": summary["took_s"],
               "opened": opened, "closed": len(closes), "open_now": summary["open_now"],
               "skipped": skipped, "ungated": ungated,
               "errors": summary["errors"], "last_error": summary["last_error"],
-              "clock_skew_s": summary["clock_skew_s"], "quote_lag_s": quote_lag}
+              "clock_skew_s": summary["clock_skew_s"], "quote_lag_s": quote_lag,
+              "stranded_settled": stranded_settled,
+              "strategy_version": STRATEGY_VERSION}
+        if unresolved:                      # a result that is neither yes nor no
+            hb["unresolved"] = unresolved
         if summary["overdue"] is not None:   # readers take a missing key as "unknown";
             hb["overdue"] = summary["overdue"]   # a null block would only trip them up
         _write_heartbeat(heartbeat, hb)
@@ -666,8 +764,12 @@ def run_loop() -> int:
             er = f" ERRORS={c['errors']}" if c.get("errors") else ""
             n_od = (c.get("overdue") or {}).get("n")
             od = f" OVERDUE={n_od}" if n_od else ""
+            ss = (f" STRANDED_SETTLED={c['stranded_settled']}"
+                  if c.get("stranded_settled") else "")
+            un = f" UNRESOLVED={len(c['unresolved'])}" if c.get("unresolved") else ""
             print(f"[{_now_iso()}] opened={c['opened']} closed={c['closed']} "
-                  f"open_now={c['open_now']} regime={c.get('regime')} {sk}{ug}{er}{od}")
+                  f"open_now={c['open_now']} regime={c.get('regime')} "
+                  f"{sk}{ug}{er}{ss}{un}{od}")
         except KeyboardInterrupt:
             raise
         except Exception as e:  # noqa: BLE001
@@ -860,6 +962,27 @@ def _selftest() -> int:
                  "ticker": "KXBTC15M-NEW-1", "rule": "H1_settlement_lag", "mins_left": 1.0}}
     od = overdue_positions(stranded, now)
     assert od == {"n": 1, "oldest": "KXBTC15M-OLD-1", "oldest_h": 66.0}, od
+    # v5: a stranded position is settled from its own market (owner decision B) - only
+    # the one past its close, with the close marked as made outside the sweep
+    def lookup_get(url, params=None):
+        if url.endswith("/markets/KXBTC15M-OLD-1"):
+            return {"market": {"ticker": "KXBTC15M-OLD-1", "result": "yes"}}
+        return fake_get(url, params)
+    with tempfile.TemporaryDirectory() as td:
+        ps = Path(td) / "stranded.jsonl"
+        _append([dict(v, side="yes", price=0.85, contracts=1, fee=0.01)
+                 for v in stranded.values()], ps)
+        saved = dict(_STRANDED_RETRY)
+        try:
+            cs = run_cycle(get=lookup_get, now=now, path=ps,
+                           depth_fn=lambda t, s, pr: 100)
+        finally:
+            _STRANDED_RETRY.clear()
+            _STRANDED_RETRY.update(saved)
+        assert cs["stranded_settled"] == 1, cs
+        cl = [r for r in _load(ps) if r.get("t") == "close"]
+        assert [(r["ticker"], r["via"], r["v"]) for r in cl] == [
+            ("KXBTC15M-OLD-1", "market_lookup", STRATEGY_VERSION)], cl
 
     # every request failing must not look like a quiet market: the cycle completes,
     # writes no row, and its status file says how many requests failed and why (2
@@ -960,6 +1083,20 @@ def main() -> int:
     if cmd == "report":
         print_report(build_report(_load(LEDGER)))
         return 0
+    if cmd == "lookup" and len(sys.argv) > 2:
+        # Read-only host check of the v5 stranded-settle path: which endpoint answered
+        # for this market and what result it gave ('' = not settled yet).
+        import stage0_collector as s0
+
+        def shown(url, params=None):
+            try:
+                return s0._get(url, params)
+            except Exception as e:  # noqa: BLE001
+                print(f"  {_endpoint(url)}: {type(e).__name__}: {str(e)[:120]}")
+                raise
+        res, where = lookup_result(sys.argv[2], shown)
+        print(f"{sys.argv[2]}: result={res!r} from={where}")
+        return 0 if res in ("yes", "no") else 1
     print(__doc__)
     return 1
 
