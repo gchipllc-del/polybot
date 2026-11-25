@@ -453,11 +453,45 @@ def test_a_cycle_that_raises_still_writes_the_heartbeat_with_every_key(tmp_path)
     assert (s["cycle_error"], s["failed_cycles"]) == (None, 0)
     assert json.loads(hb.read_text(encoding="utf-8")) == s
 
-    # a failed cycle with no heartbeat to carry from says 0 / unknown, and still raises
+    # a failed cycle with no heartbeat to carry from says UNKNOWN (null), never 0 - "0
+    # rules" read as "none registered" (this used to assert 0, 0, 0) - and still raises
     with pytest.raises(OSError):
         cycle(_exchange(), tmp_path, lp, heartbeat=tmp_path / "fresh" / "hb.json")
     s = json.loads((tmp_path / "fresh" / "hb.json").read_text(encoding="utf-8"))
-    assert (s["rules"], s["series"], s["open_now"], s["regime"]) == (0, 0, 0, "unknown")
+    assert tuple(s)[:10] == OLD_KEYS and s["cycle_error"]
+    assert (s["rules"], s["series"], s["open_now"], s["regime"]) == (None, None, None,
+                                                                     "unknown")
+    assert "rules=? " in sp.cycle_line(s) and "open_now=? " in sp.cycle_line(s)
+
+
+def test_readers_take_a_first_failed_heartbeat_as_unknown(tmp_path, monkeypatch, capsys):
+    """The first-ever cycle dies before it reads the registry: the watchdog and the
+    command center must report the FAILED cycle - not 'no sleeve rules yet' - and
+    `report` must not print None."""
+    hb = tmp_path / "hb.json"
+    with pytest.raises(OSError):
+        cycle(_exchange(), tmp_path, tmp_path / "ledger.jsonl", heartbeat=hb)
+    import healthcheck as hc
+    import lib.command_center as cc
+    monkeypatch.setattr(hc, "_data", lambda name: hb if name == hc.SLEEVE_HB
+                        else tmp_path / name)
+    monkeypatch.setattr(hc, "_results", [])
+    monkeypatch.setattr(hc, "_state", {})
+    hc.check_sleeve_paper()
+    said = " ".join(str(r) for r in hc._results)
+    assert "FAIL" in said or "failed" in said
+    assert "no sleeve rules yet" not in said
+    monkeypatch.setattr(sp, "HEARTBEAT", hb)
+    chip = cc._sleeve_trader(NOW.timestamp() + 30)
+    assert chip["status"] == "failing", chip
+    for name, file in (("RULES", "rules.jsonl"), ("LEDGER", "ledger.jsonl")):
+        monkeypatch.setattr(sp, name, tmp_path / file)
+    monkeypatch.setattr(cc, "CRYPTO_LEDGER", tmp_path / "crypto.jsonl")
+    favorites(sp.RULES)
+    capsys.readouterr()
+    assert run_main(monkeypatch, "report") == 0
+    out = capsys.readouterr().out
+    assert "open now ? |" in out and "None" not in out
 
 
 def test_the_run_loop_logs_what_it_prints(paths, monkeypatch, capsys):

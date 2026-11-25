@@ -97,6 +97,11 @@ cycle that fails, and next to its old counts it says why a live trader may not b
 | `overdue` | open positions more than 24 h past their close with no yes/no result: `n`, `oldest`, `oldest_h` |
 | `took_s` | the cycle's wall time |
 
+A failed cycle carries `rules`, `series` and `open_now` over from the last heartbeat. When
+there is none (the very first cycle died before it read the registry) they are `null`,
+meaning unknown, and never `0`. `0` rules read as "none registered", and the advice for
+that is to register rules the owner already has. The cycle line and `report` print `?`.
+
 None of this changes what a rule trades. Settlement asks about each market once a cycle,
 and about a position more than 24 h overdue once an hour (every cycle again while its
 rule uses half of its 50 slots, so a late close never costs an entry). A registry row

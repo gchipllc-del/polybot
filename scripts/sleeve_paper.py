@@ -500,8 +500,9 @@ def cycle_line(s: dict) -> str:
     """One cycle on one line. A healthy line reads as it always did, plus how long the
     cycle took; every failure count that is not zero is named, so six hours of failed
     requests no longer print the same line as six healthy hours."""
-    parts = [f"[{s['ts'][:19]}]", f"rules={s['rules']}", f"opened={s['opened']}",
-             f"closed={s['closed']}", f"open_now={s['open_now']}", f"regime={s['regime']}"]
+    parts = [f"[{s['ts'][:19]}]", f"rules={_known(s['rules'])}", f"opened={s['opened']}",
+             f"closed={s['closed']}", f"open_now={_known(s['open_now'])}",
+             f"regime={s['regime']}"]
     parts += [f"{k}={v}" for k, v in s["skipped"].items()]
     if s["ungated"]:
         parts.append(f"UNGATED={s['ungated']}")
@@ -566,7 +567,9 @@ def _heartbeat_of(c: SimpleNamespace, now: datetime, state: dict, error: Excepti
     `report`) index the first ten keys, so ALL of them are ALWAYS there with the meaning
     they always had - also after a cycle that raised: whatever that cycle did not get far
     enough to learn is carried over from the last heartbeat, never reported as zero
-    ("0 rules" would send the owner off to register rules he already has)."""
+    ("0 rules" would send the owner off to register rules he already has). With no
+    heartbeat to carry from, `rules`, `series` and `open_now` are null (unknown); such a
+    heartbeat always carries `cycle_error`, which every reader looks at first."""
     prev = _last_heartbeat(state, heartbeat) if error is not None else {}
     new, closes = (c.new, c.closes) if c.appended else ([], [])
     regime = c.regime.get("regime") if isinstance(c.regime, dict) else None
@@ -603,12 +606,15 @@ def _heartbeat_of(c: SimpleNamespace, now: datetime, state: dict, error: Excepti
         state["depth_streak"] = 0
     summary = {
         "ts": _iso(now),
-        "rules": c.rules if c.rules is not None else prev.get("rules", 0),
-        "series": c.series if c.series is not None else prev.get("series", 0),
+        # null = UNKNOWN: a first-ever cycle that died before it read the registry has
+        # nothing to carry over, and 0 would read as "no rules registered" (the
+        # watchdog's advice for that is to register rules the owner already has)
+        "rules": c.rules if c.rules is not None else prev.get("rules"),
+        "series": c.series if c.series is not None else prev.get("series"),
         "opened": len(new), "closed": len(closes), "skipped": c.skipped,
         "ungated": c.ungated, "errors": c.errors,
         "regime": regime if regime is not None else prev.get("regime", "unknown"),
-        "open_now": open_now if open_now is not None else prev.get("open_now", 0),
+        "open_now": open_now if open_now is not None else prev.get("open_now"),
         # ── added 2026-11: why a trader that is alive may not be trading ──
         "poll_errors": c.poll_errors,
         "market_errors": c.market_errors,
@@ -1170,6 +1176,11 @@ def evaluate(rows: list[dict], rules: dict[str, dict], extra_stats=()) -> list[d
     return out
 
 
+def _known(v) -> str:
+    """A heartbeat figure for print: '?' for null (unknown), never 'None' or 0."""
+    return "?" if v is None else str(v)
+
+
 def cmd_report() -> int:
     rules = active_rules(RULES)
     rows = _load_jsonl(LEDGER)
@@ -1186,7 +1197,7 @@ def cmd_report() -> int:
     print(f"{len(rules)} active rules on "
           f"{len({x for r in rules.values() for x in series_of(r)})} "
           f"sleeves | last cycle {str(hb.get('ts', 'never'))[:19]} | open now "
-          f"{hb.get('open_now', 0)} | regime {hb.get('regime', '?')}")
+          f"{_known(hb.get('open_now', 0))} | regime {hb.get('regime', '?')}")
     if hb.get("cycle_error"):
         print(f"THE LAST CYCLE FAILED ({hb.get('failed_cycles', '?')} in a row): "
               f"{hb['cycle_error']}")
