@@ -144,43 +144,299 @@ def _account_payload() -> dict:
     return account_snapshot()
 
 
-# ── Flask app ────────────────────────────────────────────────────────
+# ── the two big files, read incrementally ─────────────────────────────────────
+#
+# Each rebuild used to parse the whole collector log TWICE (Stage-0, then Shadow) and the
+# paper ledger twice (Trading status, then Paper book), holding every row in a list:
+# 11-13 s of CPU and 0.9-1.1 GB per rebuild at today's size, growing by about 0.25 s and
+# 20 MB a day, once a minute while a tab is open and every 15 minutes for the watchdog.
+#
+# Now one reader per file (lib.jsonl_io.Follower) reads only what was appended since the
+# last rebuild and keeps ONLY the rows the reports can ever use; those rows go to the
+# repo's own report functions - stage0_collector.build_report, shadow_book.build and
+# paper_trader.build_report - so the page and the CLI reports cannot drift apart: nothing
+# of the join, the fees or the P&L is written a second time here, only "which rows can
+# never matter" (pinned against the whole-file result in tests/test_kalshi_dashboard_
+# incremental.py). A row whose classification raises is kept as it is, so the report
+# raises on it exactly as it did on the whole file.
+#
+# The file can be REPLACED under us (the collector's daily rotation moves rows older
+# than 30 days into data/archive/) or shrink: the Follower notices and the reader starts
+# over from the top. An old row edited in place at the same size is invisible to an
+# offset reader, so each reader also starts over every FULL_REREAD_S. A file is open only
+# for the length of one read - Windows cannot replace a file someone holds open.
+
+FULL_REREAD_S = 3600.0
+
+
+def _scripts_module(name: str):
+    import importlib
+    import sys as _sys
+    sdir = str(ROOT / "scripts")
+    if sdir not in _sys.path:
+        _sys.path.insert(0, sdir)
+    return importlib.import_module(name)
+
+
+def _slim(r: dict, keys) -> dict:
+    return {k: r[k] for k in keys if k in r}
+
+
+class _Incremental:
+    """A Follower plus the compact state built from it. Subclasses: _reset() and _feed()."""
+
+    def _begin(self) -> None:
+        """Called before each read (look up what _feed needs once, not per row)."""
+
+    def __init__(self, path: Path, clock=time.monotonic):
+        from lib.jsonl_io import Follower
+        self.path = Path(path)
+        self._follower = Follower(self.path)
+        self._clock = clock
+        self._full_at = None
+        self._lock = threading.Lock()
+        self.version = 0                 # moves whenever the kept state changed
+        self._reset()
+
+    def refresh(self) -> None:
+        """Take in what was appended since the last call. A file that exists but cannot
+        be opened (locked, a directory) RAISES, as the whole-file read did - unknown must
+        not read as empty. A missing file is no rows."""
+        try:
+            open(self.path, "rb").close()
+        except FileNotFoundError:
+            pass
+        now = self._clock()
+        if self._full_at is None or now - self._full_at >= FULL_REREAD_S:
+            self._follower.rewind()
+        self._begin()
+        restarted, lines = self._follower.poll()
+        if restarted:
+            self._full_at = now
+            self._reset()
+            self.version += 1
+        n = 0
+        try:
+            for line in lines:           # streamed: the file is held only while this runs
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                self._feed(row)
+                n += 1
+        except BaseException:
+            self._follower.rewind()      # half-taken state: start over next time
+            raise
+        finally:
+            close = getattr(lines, "close", None)
+            if close:
+                close()
+        if n:
+            self.version += 1
+
+
+class _CollectorRows(_Incremental):
+    """The collector log, cut down to what stage0_collector.build_report and
+    shadow_book.build can ever select: every settle row, the first obs per (ticker, time
+    band), and the first qualifying obs per (ticker, shadow rule) - with its book, which
+    shadow_book.build reads to count fills. Kept in file order."""
+
+    _OBS_KEYS = ("t", "ticker", "mins_left", "yes_ask", "no_ask", "ts")
+
+    def _begin(self) -> None:
+        self._s0 = _scripts_module("stage0_collector")
+        self._sb = _scripts_module("shadow_book")
+
+    def _reset(self) -> None:
+        self.kept: list = []
+        self._first: set = set()         # (ticker, band) taken  - stage0 join
+        self._picked: set = set()        # (ticker, rule) taken  - shadow book
+
+    def _stage0_new(self, r: dict, s0) -> bool:
+        # stage0_collector.build_report: the first obs per (ticker, band)
+        if r.get("mins_left") is None:
+            return False
+        band = next((b[2] for b in s0.TIME_BANDS if b[0] <= r["mins_left"] < b[1]), None)
+        if band is None:
+            return False
+        key = (r["ticker"], band)
+        if key in self._first:
+            return False
+        self._first.add(key)
+        return True
+
+    def _shadow_new(self, r: dict, sb) -> bool:
+        # shadow_book.build: the first qualifying obs per (ticker, rule) - the same tests
+        band = sb._band_of(r.get("mins_left"))
+        if band is None:
+            return False
+        ya, na = r.get("yes_ask"), r.get("no_ask")
+        if ya is None or na is None:
+            return False
+        try:
+            ya, na = float(ya), float(na)
+        except (TypeError, ValueError):
+            return False
+        fav_ask = ya if ya >= na else na
+        lng_ask = na if ya >= na else ya
+        new = False
+        for rule in sb.RULES:
+            if rule["band"] != band:
+                continue
+            ask = fav_ask if rule["side"] == "favorite" else lng_ask
+            if not (rule["lo"] <= ask < rule["hi"]):
+                continue
+            key = (r.get("ticker"), rule["name"])
+            if key not in self._picked:
+                self._picked.add(key)
+                new = True
+        return new
+
+    def _feed(self, r) -> None:
+        if not isinstance(r, dict):
+            self.kept.append(r)          # the reports raise on it, as on the whole file
+            return
+        t = r.get("t")
+        if t == "settle":
+            self.kept.append(_slim(r, ("t", "ticker", "result")))
+            return
+        if t != "obs":
+            return
+        s0, sb = self._s0, self._sb
+        odd = False
+        try:
+            for_stage0 = self._stage0_new(r, s0)
+        except Exception:  # noqa: BLE001 - build_report raises on this row too
+            odd, for_stage0 = True, False
+        try:
+            for_shadow = self._shadow_new(r, sb)
+        except Exception:  # noqa: BLE001 - shadow_book.build raises on this row too
+            odd, for_shadow = True, False
+        if odd:
+            self.kept.append(r)
+        elif for_shadow:
+            self.kept.append(_slim(r, self._OBS_KEYS + ("book",)))
+        elif for_stage0:
+            self.kept.append(_slim(r, self._OBS_KEYS))
+
+    def rows(self) -> tuple[list, int]:
+        with self._lock:
+            self.refresh()
+            return list(self.kept), self.version
+
+
+class _LedgerRows(_Incremental):
+    """The crypto paper ledger, cut down to what paper_trader.build_report can ever use:
+    every close row (its P&L fields), the open rows of every position not yet closed (a
+    close anywhere removes its key, in open_positions), and the first open row with a
+    time stamp ('since'). Plus the count of open rows, for Trading status."""
+
+    _CLOSE_KEYS = ("t", "ticker", "rule", "won", "pnl")
+
+    def _reset(self) -> None:
+        self.opens: list = []            # open rows that can still matter, file order
+        self.closes: list = []           # slim close rows (and rows of an odd shape)
+        self.n_open_rows = 0             # every dict row with t == "open"
+        self._closed: set = set()
+        self._since = None               # the first open row with a time stamp
+        self._prune_at = 0
+
+    @staticmethod
+    def _key(r: dict):
+        try:
+            key = (r["ticker"], r["rule"])
+            hash(key)
+            return key
+        except Exception:  # noqa: BLE001 - open_positions raises on it: keep the row
+            return None
+
+    def _feed(self, r) -> None:
+        if not isinstance(r, dict):
+            self.closes.append(r)        # build_report raises on it, as on the whole file
+            return
+        t = r.get("t")
+        if t == "open":
+            self.n_open_rows += 1
+            if self._since is None and r.get("ts"):
+                self._since = r
+            self.opens.append(r)
+        elif t == "close":
+            self.closes.append(_slim(r, self._CLOSE_KEYS))
+            key = self._key(r)
+            if key is not None:
+                self._closed.add(key)
+
+    def _prune(self) -> None:
+        if len(self.opens) < 2 * self._prune_at + 64:
+            return
+        keep = []
+        for r in self.opens:
+            key = self._key(r)
+            if key is None or key not in self._closed or r is self._since:
+                keep.append(r)
+        self.opens = keep
+        self._prune_at = len(keep)
+
+    def rows(self) -> tuple[list, int, int]:
+        """(rows for paper_trader.build_report, open-row count, version)."""
+        with self._lock:
+            self.refresh()
+            self._prune()
+            return self.opens + self.closes, self.n_open_rows, self.version
+
+
+_READERS: dict = {}
+_READERS_LOCK = threading.Lock()
+
+
+def _reader(kind, path) -> _Incremental:
+    """One reader per (kind, file) for the life of the process."""
+    key = (kind.__name__, str(Path(path).resolve()))
+    with _READERS_LOCK:
+        rd = _READERS.get(key)
+        if rd is None:
+            rd = _READERS[key] = kind(Path(path))
+        return rd
+
+
+_PANELS: dict = {}           # panel -> (version, payload): no new rows, no new report
+
+
+def _cached(name: str, version, build):
+    hit = _PANELS.get(name)
+    if hit is not None and hit[0] == version:
+        return hit[1]
+    payload = build()
+    _PANELS[name] = (version, payload)
+    return payload
+
 
 def _stage0_payload() -> dict:
     """Stage-0 mispricing-experiment summary (the restart's $0 test). Reuses the
     collector's own join logic so dashboard and CLI report always agree. Defensive:
-    any error -> {'error': ...} so the page never blanks."""
-    import sys as _sys
+    any error -> {'error': ...} so the page never blanks. Undecodable bytes cost their
+    own line only (replaced, then it fails json.loads like a torn line)."""
     try:
-        sdir = str(ROOT / "scripts")
-        if sdir not in _sys.path:
-            _sys.path.insert(0, sdir)
-        import stage0_collector as s0
-        rows = []
-        if s0.LOG.exists():
-            # errors="replace": one undecodable byte (a disk fault, a foreign writer) must
-            # cost its own line - which then fails json.loads like any torn line - not the
-            # whole panel for good: the log is append-only, so the byte never goes away
-            for line in s0.LOG.read_text(encoding="utf-8", errors="replace").splitlines():
-                try:
-                    rows.append(json.loads(line))
-                except json.JSONDecodeError:
-                    pass
-        rep = s0.build_report(rows)
-        cells = []
-        for band in [b[2] for b in s0.TIME_BANDS]:
-            for lo, hi in s0.BUCKETS:
-                cell = rep["table"].get((band, f"{lo:02d}-{hi:02d}c"))
-                if not cell or not cell["n"]:
-                    continue
-                n = cell["n"]
-                cells.append({"band": band, "bucket": f"{lo}-{hi}c", "n": n,
-                              "avg_cost": cell["cost"] / n,
-                              "realized": cell["wins"] / n,
-                              "gap": cell["wins"] / n - cell["cost"] / n,
-                              "fee": cell["fee"] / n})
-        return {"joined": rep["joined"], "n_settles": rep["n_settles"],
-                "verdict_ready": rep["joined"] >= 1500, "cells": cells}
+        s0 = _scripts_module("stage0_collector")
+        rows, version = _reader(_CollectorRows, s0.LOG).rows()
+
+        def build():
+            rep = s0.build_report(rows)
+            cells = []
+            for band in [b[2] for b in s0.TIME_BANDS]:
+                for lo, hi in s0.BUCKETS:
+                    cell = rep["table"].get((band, f"{lo:02d}-{hi:02d}c"))
+                    if not cell or not cell["n"]:
+                        continue
+                    n = cell["n"]
+                    cells.append({"band": band, "bucket": f"{lo}-{hi}c", "n": n,
+                                  "avg_cost": cell["cost"] / n,
+                                  "realized": cell["wins"] / n,
+                                  "gap": cell["wins"] / n - cell["cost"] / n,
+                                  "fee": cell["fee"] / n})
+            return {"joined": rep["joined"], "n_settles": rep["n_settles"],
+                    "verdict_ready": rep["joined"] >= 1500, "cells": cells}
+        return _cached("stage0", (str(s0.LOG), version), build)
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)[:200]}
 
@@ -188,40 +444,40 @@ def _stage0_payload() -> dict:
 def _shadow_payload() -> dict:
     """Shadow-book replay: what the frozen pre-registered rules WOULD have earned on
     already-collected data, after real Kalshi fees. No orders, no paper ledger."""
-    import sys as _sys
     try:
-        sdir = str(ROOT / "scripts")
-        if sdir not in _sys.path:
-            _sys.path.insert(0, sdir)
-        import shadow_book as sb
-        rep = sb.build(sb._load(sb.LOG))
-        rules = []
-        for name, r in rep["rules"].items():
-            rules.append({"name": name, "thesis": r["thesis"], "band": r["band"],
-                          "side": r["side"], "price_range": r["price_range"],
-                          "n": r["n"], "win_rate": r["win_rate"], "net": r["net"],
-                          "fees": r["fees"], "net_per_trade": r["net_per_trade"],
-                          "wr_ci95": r["wr_ci95"], "meaningful": r["meaningful"],
-                          "depth_known": r["depth_known"], "fillable": r["fillable"]})
-        return {"rules": rules, "n_settled_markets": rep["n_settled_markets"],
-                "min_n": sb.MIN_N_MEANINGFUL}
+        sb = _scripts_module("shadow_book")
+        rows, version = _reader(_CollectorRows, sb.LOG).rows()
+
+        def build():
+            rep = sb.build(rows)
+            rules = []
+            for name, r in rep["rules"].items():
+                rules.append({"name": name, "thesis": r["thesis"], "band": r["band"],
+                              "side": r["side"], "price_range": r["price_range"],
+                              "n": r["n"], "win_rate": r["win_rate"], "net": r["net"],
+                              "fees": r["fees"], "net_per_trade": r["net_per_trade"],
+                              "wr_ci95": r["wr_ci95"], "meaningful": r["meaningful"],
+                              "depth_known": r["depth_known"], "fillable": r["fillable"]})
+            return {"rules": rules, "n_settled_markets": rep["n_settled_markets"],
+                    "min_n": sb.MIN_N_MEANINGFUL}
+        return _cached("shadow", (str(sb.LOG), version), build)
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)[:200]}
 
 
 def _paper_crypto_payload() -> dict:
     """Forward-only paper book for the crypto-15 restart (scripts/paper_trader.py)."""
-    import sys as _sys
     try:
-        sdir = str(ROOT / "scripts")
-        if sdir not in _sys.path:
-            _sys.path.insert(0, sdir)
-        import paper_trader as pt
-        rep = pt.build_report(pt._load(pt.LEDGER))
-        rep["by_rule"] = [{"rule": k, **v} for k, v in rep.get("by_rule", {}).items()]
-        rep["windows"] = rep.get("windows", 0)
-        rep["open_positions"] = rep.get("open_positions", [])[:10]
-        return rep
+        pt = _scripts_module("paper_trader")
+        rows, _, version = _reader(_LedgerRows, pt.LEDGER).rows()
+
+        def build():
+            rep = pt.build_report(rows)
+            rep["by_rule"] = [{"rule": k, **v} for k, v in rep.get("by_rule", {}).items()]
+            rep["windows"] = rep.get("windows", 0)
+            rep["open_positions"] = rep.get("open_positions", [])[:10]
+            return rep
+        return _cached("paper_crypto", (str(pt.LEDGER), version), build)
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)[:200]}
 
@@ -234,13 +490,8 @@ def _trading_status_payload() -> dict:
     _build_all). It used to be swallowed and counted as zero rows, so a locked ledger read
     'PAPER OFF ... PAPER ARMED - waiting for a frozen rule to fire' while the Paper book
     panel beside it showed the read error: unknown reported as zero."""
-    import sys as _sys
-    sdir = str(ROOT / "scripts")
-    if sdir not in _sys.path:
-        _sys.path.insert(0, sdir)
-    import paper_trader as pt
-    paper_rows = len([r for r in pt._load(pt.LEDGER)
-                      if isinstance(r, dict) and r.get("t") == "open"])
+    pt = _scripts_module("paper_trader")
+    _, paper_rows, _ = _reader(_LedgerRows, pt.LEDGER).rows()
     return {
         "live": False,
         "paper": paper_rows > 0,
