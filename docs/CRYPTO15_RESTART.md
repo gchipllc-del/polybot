@@ -201,3 +201,26 @@ the old code would have written.
   the heartbeat's `overlay_rules` after the restart; if it is not 0, decide whether to
   retire those rules (retiring changes the shared cap, so it is the owner's call).
   PolybotHermes itself is unregistered by the watchdog change, not here.
+- **The collector rotates its own log** (crypto-trader#3 option A, owner decision E,
+  approved 2026-11-25). Once a day (the first cycle of each UTC day) rows older than 30
+  days move from `data\stage0_crypto.jsonl` to `data\archive\stage0_crypto-YYYY-MM.jsonl.gz`
+  (by the month of each row's `ts`; one gzip member per rotation). The archive is written
+  to a temp file, read back and checked (line count and a hash of the moved rows) before
+  it is installed; only then is the live file replaced, whole, by a temp copy of the
+  remaining rows (`os.replace`). If Windows refuses a replace because another process has
+  the file open, nothing is lost: the original stays as it was and the collector retries
+  every cycle until it goes; `data\archive\stage0_crypto.rotation-pending.json` marks a
+  rotation between its two steps, so it is finished exactly once (never archived twice).
+  A torn last line is never moved. `data/archive/` is git-ignored. Rows collected are
+  unchanged; readers now see 30 days (the trend table, the crypto dashboard's stage0
+  panel and the shadow book drop to 30 days on the first rotation day). Measured on the
+  97 MB synthetic log: first rotation 4.8 s (50 MB moved, 18 MB peak memory), a daily
+  one 0.2 s; the reassembled history was byte-identical to the original.
+  **Full history:** `py scripts\stage0_collector.py reassemble data\stage0_full.jsonl`
+  (archives in month order, then the live log), then
+  `$env:STAGE0_LOG="data\stage0_full.jsonl"` for vol_replay, shadow_book, maker_replay,
+  diagnostics or edge_analysis. `py scripts\stage0_collector.py rotate` rotates by hand
+  (it refuses while the collector runs - only the collector may rotate its log).
+  **Host check:** after the first day, `dir data\archive` shows the monthly files and
+  the collector console printed `rotated N rows`; a console line `rotation waits for a
+  reader to let go` that repeats for hours means a process keeps the log open.

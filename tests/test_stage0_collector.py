@@ -493,3 +493,212 @@ def test_the_collect_loop_no_longer_snapshots_but_the_commands_still_work(
         monkeypatch.setattr(sys, "argv", ["stage0_collector.py", cmd])
         assert s0.main() == 0
         assert said in capsys.readouterr().out
+
+
+# ── owner decision E (A): the collector rotates its own log once a day ───────
+
+import gzip  # noqa: E402
+
+NOW = datetime(2026, 11, 25, 0, 30, tzinfo=timezone.utc)
+
+
+def dated_log(path, days=40, per_day=3):
+    """Rows over the last `days` days, oldest first, one torn-proof line each."""
+    lines = []
+    for d in range(days, 0, -1):
+        for k in range(per_day):
+            t = NOW - timedelta(days=d, minutes=-7 * k)
+            lines.append(json.dumps({"t": "obs", "ts": t.isoformat(), "series": "KXBTC15M",
+                                     "ticker": f"T{d}-{k}", "spot": 1.0 + d,
+                                     "book": {"x": [1, 2]}}, separators=(",", ":")))
+        lines.append(json.dumps({"t": "settle", "ts": (NOW - timedelta(days=d)).isoformat(),
+                                 "ticker": f"T{d}-0", "result": "yes"}))
+    path.write_bytes(("\n".join(lines) + "\n").encode())
+    return path.read_bytes()
+
+
+def gz_lines(path):
+    with gzip.open(path, "rb") as g:
+        return g.read().splitlines(keepends=True)
+
+
+def test_rotation_moves_old_rows_to_verified_monthly_archives(tmp_path):
+    p = tmp_path / "stage0_crypto.jsonl"
+    before = dated_log(p)
+    r = s0.rotate_log(path=p, now=NOW)
+    arch = tmp_path / "archive"
+    assert r["moved"] == 10 * 4 and r["months"] == ["2026-10"]
+    assert sorted(f.name for f in arch.iterdir()) == ["stage0_crypto-2026-10.jsonl.gz"]
+    old = gz_lines(arch / "stage0_crypto-2026-10.jsonl.gz")
+    assert b"".join(old) + p.read_bytes() == before          # nothing lost or reordered
+    cutoff = NOW - timedelta(days=30)
+    assert all(s0._row_time(ln) < cutoff for ln in old)
+    assert all(s0._row_time(ln) >= cutoff for ln in p.read_bytes().splitlines())
+    assert not list(tmp_path.glob("*tmp*")) and not list(arch.glob("*tmp*"))
+    assert not list(arch.glob("*pending*"))
+    # a day later: one more day moves, as a second gzip member of the same month file
+    later = NOW + timedelta(days=1)
+    assert s0.rotate_log(path=p, now=later)["moved"] == 4
+    assert b"".join(gz_lines(arch / "stage0_crypto-2026-10.jsonl.gz")) + p.read_bytes() \
+        == before
+    assert s0.rotate_log(path=p, now=later) == {"moved": 0}
+    # the full history, reassembled for research tools (STAGE0_LOG=out)
+    out = tmp_path / "full.jsonl"
+    assert s0.reassemble(out, path=p) == before.count(b"\n")
+    assert out.read_bytes() == before
+
+
+def test_rotation_splits_months_and_never_moves_a_torn_tail_or_strands_undated_lines(
+        tmp_path):
+    p = tmp_path / "s.jsonl"
+    rows = [b'{"t":"obs","ts":"2026-09-30T23:59:00+00:00","x":1}\n',
+            b"\xff\xfe junk from another writer\n",            # undated: with the next row
+            b'{"t":"obs","ts":"2026-10-01T00:00:30+00:00","x":2}\n',
+            b'{"t":"obs","ts":"2026-11-24T00:00:00+00:00","x":3}\n',
+            b'{"t":"obs","ts":"2026-08-01T00:00:00+00:00","x":4}\n',  # out of order: stays
+            b'{"t":"obs","ts":"2026-11-24T00:01']                    # torn tail
+    p.write_bytes(b"".join(rows))
+    r = s0.rotate_log(path=p, now=NOW)
+    assert r == {"moved": 3, "months": ["2026-09", "2026-10"]}
+    arch = tmp_path / "archive"
+    assert gz_lines(arch / "s-2026-09.jsonl.gz") == rows[:1]
+    assert gz_lines(arch / "s-2026-10.jsonl.gz") == rows[1:3]
+    assert p.read_bytes() == b"".join(rows[3:])
+    p.write_bytes(b'{"t":"obs","ts":"2026-01-01T00:00:00+00:00"}')    # only a torn line
+    assert s0.rotate_log(path=p, now=NOW) == {"moved": 0}
+
+
+def test_a_refused_replace_leaves_the_log_untouched_and_finishes_exactly_once(
+        tmp_path, monkeypatch):
+    """Windows cannot replace a file another process has open (the trader, healthcheck,
+    news agent and dashboards all read this one). The attempt must leave the original
+    as it was, keep what is already archived, and the retry must not archive twice."""
+    p = tmp_path / "stage0_crypto.jsonl"
+    before = dated_log(p)
+    real = os.replace
+
+    def refuse_log(src, dst):
+        if Path(dst) == p:
+            raise PermissionError(13, "The process cannot access the file")
+        return real(src, dst)
+    monkeypatch.setattr(s0.os, "replace", refuse_log)
+    with pytest.raises(PermissionError):
+        s0.rotate_log(path=p, now=NOW)
+    assert p.read_bytes() == before                           # untouched
+    arch = tmp_path / "archive"
+    assert len(gz_lines(arch / "stage0_crypto-2026-10.jsonl.gz")) == 40
+    assert (arch / "stage0_crypto.rotation-pending.json").exists()
+    assert not list(tmp_path.glob("*tmp*"))
+    # the collector keeps appending meanwhile; the retry finishes the same rotation
+    with open(p, "ab") as f:
+        f.write(b'{"t":"obs","ts":"2026-11-25T00:31:00+00:00"}\n')
+    monkeypatch.setattr(s0.os, "replace", real)
+    assert s0.rotate_log(path=p, now=NOW + timedelta(minutes=1))["moved"] == 40
+    assert len(gz_lines(arch / "stage0_crypto-2026-10.jsonl.gz")) == 40   # not 80
+    out = tmp_path / "full.jsonl"
+    s0.reassemble(out, path=p)
+    assert out.read_bytes() == before + b'{"t":"obs","ts":"2026-11-25T00:31:00+00:00"}\n'
+    assert not (arch / "stage0_crypto.rotation-pending.json").exists()
+
+
+def test_a_refused_archive_replace_changes_nothing(tmp_path, monkeypatch):
+    p = tmp_path / "stage0_crypto.jsonl"
+    before = dated_log(p)
+    real = os.replace
+
+    def refuse_gz(src, dst):
+        if str(dst).endswith(".gz"):
+            raise PermissionError(13, "in use")
+        return real(src, dst)
+    monkeypatch.setattr(s0.os, "replace", refuse_gz)
+    with pytest.raises(PermissionError):
+        s0.rotate_log(path=p, now=NOW)
+    assert p.read_bytes() == before
+    assert not list((tmp_path / "archive").glob("*.gz*"))
+    monkeypatch.setattr(s0.os, "replace", real)
+    assert s0.rotate_log(path=p, now=NOW)["moved"] == 40
+    assert len(gz_lines(tmp_path / "archive" / "stage0_crypto-2026-10.jsonl.gz")) == 40
+
+
+def test_an_archive_that_does_not_verify_is_never_installed(tmp_path, monkeypatch):
+    p = tmp_path / "stage0_crypto.jsonl"
+    before = dated_log(p)
+    real = s0._prefix_lines_by_month
+
+    def drops_a_line(log, n):
+        lines = list(real(log, n))
+        return iter(lines[:-1])
+    monkeypatch.setattr(s0, "_prefix_lines_by_month", drops_a_line)
+    with pytest.raises(RuntimeError, match="did not verify"):
+        s0.rotate_log(path=p, now=NOW)
+    assert p.read_bytes() == before
+    assert not list((tmp_path / "archive").glob("*.gz*"))
+
+
+def test_the_loop_rotates_once_a_day_and_retries_a_refusal_every_cycle(tmp_path,
+                                                                        monkeypatch,
+                                                                        capsys):
+    calls = []
+    outcome = {"raise": None}
+
+    def fake_rotate(path=None, archive=None, now=None):
+        calls.append(now)
+        if outcome["raise"]:
+            raise outcome["raise"]
+        return {"moved": 0}
+    monkeypatch.setattr(s0, "rotate_log", fake_rotate)
+    monkeypatch.setattr(s0, "LOG", tmp_path / "s.jsonl")
+    rot = s0._Rotation()
+    for m in range(5):
+        rot.maybe(now=NOW + timedelta(minutes=m))
+    assert len(calls) == 1                                    # once that day
+    rot.maybe(now=NOW + timedelta(days=1))
+    assert len(calls) == 2                                    # and again the next
+    outcome["raise"] = PermissionError(13, "in use")
+    for m in range(3):
+        assert rot.maybe(now=NOW + timedelta(days=2, minutes=m)) == {"retry": True}
+    assert len(calls) == 5                                    # every cycle until it goes
+    outcome["raise"] = RuntimeError("disk full")
+    rot.maybe(now=NOW + timedelta(days=2, minutes=4))
+    rot.maybe(now=NOW + timedelta(days=2, minutes=5))
+    assert len(calls) == 6                                    # anything else: tomorrow
+    assert "rotation failed" in capsys.readouterr().out
+
+
+def test_the_collect_loop_rotates_after_each_cycle(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(s0, "run_cycle", lambda **kw: {"obs": 0, "settles": 0})
+    monkeypatch.setattr(s0._Rotation, "maybe", lambda self, **kw: seen.append(1))
+
+    def sleep(seconds):
+        if len(seen) >= 3:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(s0.time, "sleep", sleep)
+    with pytest.raises(KeyboardInterrupt):
+        s0.collect_loop()
+    assert len(seen) == 3
+
+
+def test_after_rotation_the_settled_index_still_knows_every_recent_settle(tmp_path):
+    """The replaced file restarts the index from the 30 days that are left - all a
+    sweep can return (200 markets = 50 hours) - so no settle row is written twice."""
+    p = tmp_path / "s0.jsonl"
+    dated_log(p)
+    known = s0._seen_settles(p)
+    assert "T1-0" in known and "T35-0" in known
+    s0.rotate_log(path=p, now=NOW)
+    after = s0._seen_settles(p)
+    assert "T1-0" in after and "T35-0" not in after
+    assert after == full_scan(p)
+
+
+def test_archives_and_rotation_temp_files_are_git_ignored():
+    names = ["data/archive/stage0_crypto-2026-10.jsonl.gz",
+             "data/archive/stage0_crypto-2026-10.jsonl.gz.tmp",
+             "data/archive/stage0_crypto.rotation-pending.json",
+             "data/stage0_crypto.rotate-tmp.jsonl"]
+    r = subprocess.run(["git", "check-ignore", *names], cwd=ROOT, capture_output=True,
+                       text=True)
+    if r.returncode == 128:
+        pytest.skip("not a git checkout")
+    assert sorted(r.stdout.split()) == sorted(names), r.stdout

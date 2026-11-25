@@ -22,6 +22,8 @@ only). Network calls are injectable for the selftest.
   py scripts/stage0_collector.py report
   py scripts/stage0_collector.py snapshot         # append one trend snapshot (on demand)
   py scripts/stage0_collector.py trend
+  py scripts/stage0_collector.py rotate           # move rows > 30 days to data/archive
+  py scripts/stage0_collector.py reassemble OUT   # archives + live log -> one file
   py scripts/stage0_collector.py selftest
 
 `collect` and `once` are single-instance: while one is alive a second prints "not
@@ -31,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from collections import deque
@@ -52,6 +55,26 @@ SPOT_SYMBOL = {"KXBTC15M": "BTC-USD", "KXETH15M": "ETH-USD"}
 CYCLE_S = 60                                          # frozen
 HISTORY = Path(os.environ.get("STAGE0_HISTORY")
                or (ROOT / "data" / "stage0_history.jsonl"))
+# ── rotation (owner decision E, approved 2026-11-25) ─────────────────────────
+# Once a day the collector moves rows older than ROTATE_KEEP_DAYS from the live log to
+# <archive>/<log stem>-YYYY-MM.jsonl.gz (one gzip member per rotation, by the month of
+# each row's ts), so every reader of the live file - trader, healthcheck, news agent,
+# dashboards - stops growing with it. The archive is written and VERIFIED (line count
+# and a hash of the moved bytes, read back) before the live file is replaced, and the
+# live file is replaced whole (temp file + os.replace) or not at all: on Windows that
+# fails while another process has the file open, and the collector then simply tries
+# again next cycle with nothing lost. A small pending file records a rotation between
+# its archive and live steps, so a crash or a refused replace is finished exactly once.
+# Full history = the archives in name order, then the live file (`reassemble OUT`).
+ROTATE_KEEP_DAYS = 30
+
+
+def _archive_dir(log: Path) -> Path:
+    """Where `log`'s archives go: $STAGE0_ARCHIVE, else an archive/ folder beside it
+    (data/archive/ for the live log - git-ignored)."""
+    env = os.environ.get("STAGE0_ARCHIVE")
+    return Path(env) if env else Path(log).parent / "archive"
+
 # The collect loop no longer writes an hourly trend snapshot (owner decision E, approved
 # 2026-11-25): it read the whole log every hour to serve a verdict closed on 2026-08-27.
 # `snapshot` adds one on demand; `trend` and `report` work as before.
@@ -390,9 +413,291 @@ def write_snapshot(path: Path | None = None, history: Path | None = None) -> Non
                                   "cells": cells}, separators=(",", ":"))])
 
 
+# ── rotation ─────────────────────────────────────────────────────────────────
+
+_TS_RE = re.compile(rb'"ts"\s*:\s*"([^"]+)"')
+
+
+def _row_time(line: bytes) -> datetime | None:
+    m = _TS_RE.search(line)
+    if not m:
+        return None
+    try:
+        t = datetime.fromisoformat(m.group(1).decode("ascii").replace("Z", "+00:00"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def _archive_path(log: Path, archive: Path, month: str) -> Path:
+    return archive / f"{log.stem}-{month}.jsonl.gz"
+
+
+def _pending_path(log: Path, archive: Path) -> Path:
+    return archive / f"{log.stem}.rotation-pending.json"
+
+
+def _plan(log: Path, cutoff: datetime) -> dict | None:
+    """The rows to move: the longest run of COMPLETE lines from the top of the file that
+    come before the first row dated at or after `cutoff`. Lines with no readable ts
+    travel with their neighbours (month of the next dated row, else the previous).
+    Returns {"prefix_bytes", "prefix_sha256", "months": {YYYY-MM: [n, sha256]}} or None
+    when there is nothing to move. Streams; holds no row."""
+    import hashlib
+    months: dict[str, list] = {}
+    hashes: dict[str, "hashlib._Hash"] = {}
+    whole = hashlib.sha256()
+    offset, undated, last_month = 0, [], None
+    try:
+        f = open(log, "rb")
+    except OSError:
+        return None
+    with f:
+        for line in f:
+            if not line.endswith(b"\n"):
+                break                                    # a torn tail is never moved
+            t = _row_time(line)
+            if t is not None and t >= cutoff:
+                break
+            if t is None:
+                undated.append(line)
+            else:
+                last_month = t.strftime("%Y-%m")
+                for ln in undated + [line]:
+                    m = months.setdefault(last_month, [0, None])
+                    m[0] += 1
+                    hashes.setdefault(last_month, hashlib.sha256()).update(ln)
+                undated = []
+            whole.update(line)
+            offset += len(line)
+    if undated:                                          # trailing undated lines
+        if last_month is None:
+            return None                                  # nothing datable: leave it
+        for ln in undated:
+            months[last_month][0] += 1
+            hashes[last_month].update(ln)
+    if not months:
+        return None
+    for k in months:
+        months[k][1] = hashes[k].hexdigest()
+    return {"prefix_bytes": offset, "prefix_sha256": whole.hexdigest(), "months": months}
+
+
+def _prefix_lines_by_month(log: Path, prefix_bytes: int):
+    """Yield (month, line) for the planned prefix, assigning undated lines as _plan."""
+    undated, last = [], None
+    with open(log, "rb") as f:
+        left = prefix_bytes
+        for line in f:
+            if left <= 0:
+                break
+            left -= len(line)
+            t = _row_time(line)
+            if t is None:
+                undated.append(line)
+                continue
+            last = t.strftime("%Y-%m")
+            for ln in undated:
+                yield last, ln
+            undated = []
+            yield last, line
+    for ln in undated:
+        yield last, ln
+
+
+def _count_lines_gz(path: Path) -> int:
+    import gzip
+    if not path.exists():
+        return 0
+    n = 0
+    with gzip.open(path, "rb") as g:
+        while True:
+            chunk = g.read(1 << 20)
+            if not chunk:
+                return n
+            n += chunk.count(b"\n")
+
+
+def _append_month(log: Path, archive: Path, month: str, prefix_bytes: int,
+                  old_count: int, n_new: int, sha: str) -> None:
+    """Archive `month`'s share of the prefix: existing archive + one new gzip member, in
+    a temp file, read back and checked (line count, hash of the new lines) before it
+    replaces the archive. Raises on any mismatch; the archive is then untouched."""
+    import gzip
+    import hashlib
+    import shutil
+    final = _archive_path(log, archive, month)
+    tmp = final.with_name(final.name + ".tmp")
+    try:
+        with open(tmp, "wb") as out:
+            if final.exists():
+                with open(final, "rb") as src:
+                    shutil.copyfileobj(src, out, 1 << 20)
+            with gzip.GzipFile(fileobj=out, mode="ab", mtime=0) as g:
+                for m, line in _prefix_lines_by_month(log, prefix_bytes):
+                    if m == month:
+                        g.write(line)
+            out.flush()
+            os.fsync(out.fileno())
+        h, n = hashlib.sha256(), 0
+        with gzip.open(tmp, "rb") as g:
+            for line in g:
+                if n >= old_count:
+                    h.update(line)
+                n += 1
+        if n != old_count + n_new or h.hexdigest() != sha:
+            raise RuntimeError(f"archive {final.name} did not verify "
+                               f"({n} lines, expected {old_count + n_new})")
+        os.replace(tmp, final)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def _write_json_atomic(path: Path, obj: dict) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def rotate_log(path: Path | None = None, archive: Path | None = None,
+               now: datetime | None = None, keep_days: int = ROTATE_KEEP_DAYS) -> dict:
+    """Move rows older than `keep_days` from the live log to monthly gzip archives.
+
+    Returns what happened: {"moved": rows, "months": [...]} or {"moved": 0} when there
+    was nothing to do. Raises PermissionError when a file could not be replaced because
+    someone has it open (Windows) - nothing is lost and the caller simply retries later;
+    a pending rotation is then finished first. Must run in the collector's own process
+    (or under its lock): rows appended between the copy and the replace would be lost."""
+    import hashlib
+    import shutil
+    log = Path(path or LOG)
+    arch = Path(archive) if archive else _archive_dir(log)
+    now = now or datetime.now(timezone.utc)
+    pend = _pending_path(log, arch)
+    if pend.exists():
+        plan = json.loads(pend.read_text(encoding="utf-8"))
+    else:
+        from datetime import timedelta
+        plan = _plan(log, now - timedelta(days=keep_days))
+        if plan is None:
+            return {"moved": 0}
+        arch.mkdir(parents=True, exist_ok=True)
+        for month in plan["months"]:
+            plan["months"][month] = [*plan["months"][month],
+                                     _count_lines_gz(_archive_path(log, arch, month))]
+        _write_json_atomic(pend, plan)
+    def archived(month):
+        return _count_lines_gz(_archive_path(log, arch, month))
+
+    # 1. the archives (each month once: a month already holding its rows is skipped)
+    h = hashlib.sha256()
+    with open(log, "rb") as f:
+        left = plan["prefix_bytes"]
+        while left > 0:
+            chunk = f.read(min(1 << 20, left))
+            if not chunk:
+                break
+            h.update(chunk)
+            left -= len(chunk)
+    if h.hexdigest() != plan["prefix_sha256"]:
+        pend.unlink()
+        if all(archived(m) == old + n for m, (n, _sha, old) in plan["months"].items()):
+            # archived, and the live file already replaced: only the pending note was
+            # left behind (a crash between the replace and its removal)
+            return {"moved": sum(v[0] for v in plan["months"].values()),
+                    "months": sorted(plan["months"])}
+        raise RuntimeError("live log changed since the rotation was planned; "
+                           "nothing removed from it, planning again next time")
+    for month, (n_new, sha, old_count) in sorted(plan["months"].items()):
+        have = archived(month)
+        if have == old_count + n_new:
+            continue                                     # done before a crash/refusal
+        if have != old_count:
+            raise RuntimeError(f"{_archive_path(log, arch, month).name} holds {have} "
+                               f"lines, expected {old_count}: left for a human")
+        _append_month(log, arch, month, plan["prefix_bytes"], old_count, n_new, sha)
+    # 2. the live file, whole: everything after the moved rows, then one replace
+    tmp = log.with_name(f"{log.stem}.rotate-tmp{log.suffix}")
+    try:
+        with open(log, "rb") as src, open(tmp, "wb") as out:
+            size = os.fstat(src.fileno()).st_size
+            src.seek(plan["prefix_bytes"])
+            shutil.copyfileobj(src, out, 1 << 20)
+            out.flush()
+            os.fsync(out.fileno())
+        if tmp.stat().st_size != size - plan["prefix_bytes"]:
+            raise RuntimeError("live copy is short; not replaced")
+        os.replace(tmp, log)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    pend.unlink()
+    moved = sum(v[0] for v in plan["months"].values())
+    return {"moved": moved, "months": sorted(plan["months"])}
+
+
+def reassemble(out: Path, path: Path | None = None, archive: Path | None = None) -> int:
+    """Write the full history - every archive in month order, then the live log - to
+    `out`, for research tools (STAGE0_LOG=out). Returns the number of lines written."""
+    import gzip
+    import shutil
+    log = Path(path or LOG)
+    arch = Path(archive) if archive else _archive_dir(log)
+    parts = sorted(arch.glob(f"{log.stem}-????-??.jsonl.gz")) if arch.exists() else []
+    with open(out, "wb") as dst:
+        for part in parts:
+            with gzip.open(part, "rb") as g:
+                shutil.copyfileobj(g, dst, 1 << 20)
+        if log.exists():
+            with open(log, "rb") as src:
+                shutil.copyfileobj(src, dst, 1 << 20)
+    with open(out, "rb") as f:
+        return sum(chunk.count(b"\n") for chunk in iter(lambda: f.read(1 << 20), b""))
+
+
+class _Rotation:
+    """When the loop rotates: once per UTC day (at the first cycle of the day), and on
+    every cycle while a rotation is pending or was refused (a reader had the file open).
+    Any other failure waits for the next day, so a stuck rotation never costs a cycle
+    more than once a day. Never raises."""
+
+    def __init__(self):
+        self.done_day = None
+
+    def maybe(self, now: datetime | None = None, path: Path | None = None,
+              archive: Path | None = None) -> dict | None:
+        now = now or datetime.now(timezone.utc)
+        log = Path(path or LOG)
+        arch = Path(archive) if archive else _archive_dir(log)
+        pending = _pending_path(log, arch).exists()
+        if self.done_day == now.date() and not pending:
+            return None
+        try:
+            r = rotate_log(path=path, archive=archive, now=now)
+        except PermissionError as e:
+            print(f"[{_now_iso()}] rotation waits for a reader to let go "
+                  f"({type(e).__name__}); retrying next cycle")
+            return {"retry": True}
+        except Exception as e:  # noqa: BLE001
+            print(f"[warn] rotation failed: {type(e).__name__}: {str(e)[:160]}")
+            self.done_day = now.date()
+            return {"error": str(e)[:160]}
+        self.done_day = now.date()
+        if r.get("moved"):
+            print(f"[{_now_iso()}] rotated {r['moved']} rows older than "
+                  f"{ROTATE_KEEP_DAYS} days -> {arch} ({', '.join(r['months'])})")
+        return r
+
+
 def collect_loop() -> int:
     print(f"stage0 collector - every {CYCLE_S}s, series {SERIES} -> {LOG}")
     print("ctrl-c to stop. Frozen protocol: no parameter changes mid-sample.")
+    rotation = _Rotation()
     while True:
         t0 = time.time()
         try:
@@ -402,6 +707,7 @@ def collect_loop() -> int:
             raise
         except Exception as e:  # noqa: BLE001
             print(f"[warn] cycle failed: {e}")
+        rotation.maybe()                     # after the cycle's rows; never raises
         time.sleep(max(1.0, CYCLE_S - (time.time() - t0)))
 
 
@@ -658,13 +964,27 @@ def _selftest() -> int:
         write_snapshot(path=lp, history=hp)
         snap = json.loads(hp.read_text().splitlines()[0])
         assert snap["joined"] == 1 and any(c["bucket"] == "80-90c" for c in snap["cells"])
+
+    # rotation: rows older than ROTATE_KEEP_DAYS go to a verified monthly archive, the
+    # live file keeps the rest, and the two reassemble to the original byte for byte
+    with tempfile.TemporaryDirectory() as td:
+        lp = Path(td) / "s0.jsonl"
+        rows = [json.dumps({"t": "obs", "ts": (now - timedelta(days=d)).isoformat()})
+                for d in (45, 40, 31, 29, 1)]
+        lp.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        original = lp.read_bytes()
+        r = rotate_log(path=lp, now=now)
+        assert r == {"moved": 3, "months": ["2026-06", "2026-07"]}, r
+        assert lp.read_bytes() == ("\n".join(rows[3:]) + "\n").encode()
+        assert reassemble(Path(td) / "full.jsonl", path=lp) == 5
+        assert (Path(td) / "full.jsonl").read_bytes() == original
     print("selftest OK")
     return 0
 
 
 def main() -> int:
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
-    if cmd in ("collect", "once"):
+    if cmd in ("collect", "once", "rotate"):
         # ONE collector per log: a second copy logs every observation and every
         # settlement twice. Taken here, never inside run_cycle - tests, the selftest
         # and the paper trader call the cycle functions directly.
@@ -678,6 +998,14 @@ def main() -> int:
     if cmd == "once":
         c = run_cycle()
         print(f"obs={c['obs']} new_settles={c['settles']} -> {LOG}")
+        return 0
+    if cmd == "rotate":                  # by hand, under the collector's lock
+        r = rotate_log()
+        print(f"moved {r.get('moved', 0)} rows -> {_archive_dir(LOG)}")
+        return 0
+    if cmd == "reassemble" and len(sys.argv) > 2:
+        n = reassemble(Path(sys.argv[2]))
+        print(f"{n} lines -> {sys.argv[2]}  (then: $env:STAGE0_LOG=\"{sys.argv[2]}\")")
         return 0
     if cmd == "report":
         print_report(build_report(iter_rows(LOG)))
