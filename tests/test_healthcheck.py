@@ -489,6 +489,24 @@ def test_a_stale_crypto_heartbeat_means_not_cycling(results, world):
     assert _said(results, "paper") == [(hc.WARN, "heartbeat unreadable")]
 
 
+def test_a_stale_heartbeat_beside_a_ledger_not_yet_quiet_is_a_warning(results, world):
+    """A healthy trader can go more than 10 minutes between an entry and its settlement,
+    so a ledger 15 minutes old is not yet quiet by its own 20-minute bar: the stale
+    heartbeat beside it is 'not being written' (WARN), never FAIL 'not cycling'. The
+    bar was 10 minutes, which turned this exact case red."""
+    world.write("paper_crypto15.jsonl", "{}\n", age_min=15)
+    world.write(hc.PAPER_HB, TODAYS_CRYPTO_HEARTBEAT, age_min=30)
+    hc.check_crypto_paper()
+    ((status, msg),) = _said(results, "paper")
+    assert status == hc.WARN and "heartbeat is not being written" in msg, msg
+
+    world.age("paper_crypto15.jsonl", 21)         # past the ledger's own bar: not cycling
+    results.clear()
+    hc.check_crypto_paper()
+    ((status, msg),) = _said(results, "paper")
+    assert status == hc.FAIL and "not cycling" in msg, msg
+
+
 def test_failing_requests_warn_only_when_seen_on_two_runs(results, world):
     """One failed request in the one cycle in fifteen that the watchdog reads would flap
     the log. Seen again at the next run, it is a pattern."""
@@ -831,6 +849,22 @@ def test_positions_booked_without_a_fill_check_in_the_last_day_are_counted(resul
         (hc.OK, "2 rules on 11 sleeves, 15 open (cycle 1 min ago)")]
     _ledger(world.path("paper_sleeves.jsonl"), [r for r in rows if r["depth"] is not None])
     assert [st for st, _ in _sleeves(world, results, TODAYS_SLEEVE_HEARTBEAT)] == [hc.OK]
+
+
+def test_an_unexpected_sleeve_ledger_row_costs_one_warning_not_the_check(results, world):
+    """The ledger ANALYSIS sits inside the same guard as the ledger load: a row the
+    analysis cannot handle (here a rule name that is a list - unhashable) is one 'sleeve
+    ledger not checked' WARN, and the heartbeat verdict is still given. Outside the
+    guard it raised out of check_sleeve_paper and the line was lost."""
+    now = world.now
+    _registry(world, "HOURLY_FAV")
+    rows = _opens("HOURLY_FAV", [now - 2 * HOUR])
+    rows.append(dict(rows[0], rule=["HOURLY_FAV"], ticker="ODD-1"))
+    _ledger(world.path("paper_sleeves.jsonl"), rows)
+    said = _sleeves(world, results, TODAYS_SLEEVE_HEARTBEAT)
+    assert [st for st, _ in said] == [hc.WARN, hc.OK], said
+    assert said[0][1].startswith("sleeve ledger not checked: TypeError"), said[0][1]
+    assert said[1][1] == "2 rules on 11 sleeves, 15 open (cycle 1 min ago)"
 
 
 # ── overdue positions: open long after their market closed ────────────────────
