@@ -35,3 +35,18 @@ Each read is one open + read + close, so the collector's daily rotation (rows pa
 days moved to `data\archive\`) can replace the file between two reads.
 
 **On the host:** the `PolybotHealth` run should take a few seconds; nothing to do.
+
+### `[api]` judges the crypto page's snapshot rebuild (dashboards#3, watchdog half)
+
+The crypto page serves its last `/api/all` snapshot while it rebuilds the next one in
+the background. A rebuild that hangs, or one that cannot start, froze the page behind
+HTTP 200, and the watchdog said `/api/all healthy`. It now reads the body's
+`rebuild_started` and `last_rebuild_error` (added to the dashboard in wave 1):
+
+- `last_rebuild_error` set: WARN; still set at the next run: FAIL ("numbers are frozen").
+- a rebuild running more than 3 min: WARN; more than 10 min: FAIL ("stuck"; restart
+  PolybotDashboards). A rebuild takes about 15 s today.
+- neither key (a dashboard still on older code): judged as before. `age_s` is not
+  judged - the watchdog's own lone request always gets an old snapshot.
+
+**On the host:** restart PolybotDashboards after the pull so the page sends the keys.

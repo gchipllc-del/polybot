@@ -766,26 +766,77 @@ def check_ports() -> None:
             record(FAIL, "ports", f"{name} NOT listening on {port}")
 
 
+# The crypto page rebuilds its /api/all snapshot in the background and serves the last
+# one meanwhile - so a rebuild that hangs, or one that cannot start (a process short of
+# memory), froze the page for good behind HTTP 200 with every panel looking fine. The
+# body says how the rebuilding is going (lib/kalshi_dashboard.py, since wave 1):
+# rebuild_started (ISO, the rebuild in flight) and last_rebuild_error. A dashboard on
+# older code sends neither: unknown, judged as before. (age_s is NOT judged: a lone
+# request after an idle stretch always gets an old snapshot and starts its rebuild.)
+API_REBUILD_SLOW_MIN = 3.0      # a rebuild takes ~15 s today, ~65 s at five times the data
+API_REBUILD_STUCK_MIN = 10.0
+
+
+def _fetch_api() -> dict:
+    """GET /api/all on the crypto dashboard - one seam, so tests serve the body."""
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open("http://127.0.0.1:5153/api/all", timeout=8) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+    if not isinstance(data, dict):
+        raise ValueError("body is not a JSON object")
+    return data
+
+
 def check_api() -> None:
     """A serving port proves nothing - the payload has to be valid. This is the check
     that would have caught the tradingcore 500s while the page still 'loaded'."""
     if not _listening(5153):
         record(WARN, "api", "skipped (dashboard not serving)")
+        _forget("api.")
         return
-    import urllib.request
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open("http://127.0.0.1:5153/api/all", timeout=8) as r:
-            data = json.loads(r.read().decode("utf-8", "replace"))
+        data = _fetch_api()
     except Exception as e:  # noqa: BLE001
         record(FAIL, "api", f"/api/all unreachable: {type(e).__name__}")
+        _forget("api.")
         return
+    rebuild_bad = _judge_rebuild(data)
     broken = [k for k, v in data.items() if isinstance(v, dict) and v.get("error")]
     if broken:
         for k in broken:
             record(WARN, "api", f"panel '{k}' reports: {str(data[k]['error'])[:70]}")
-    else:
+    elif not rebuild_bad:
         record(OK, "api", f"/api/all healthy ({len(data)} panels, no errors)")
+
+
+def _judge_rebuild(data: dict) -> bool:
+    """[api] findings about the snapshot rebuild itself; True when there was one."""
+    err = data.get("last_rebuild_error")
+    if isinstance(err, str) and err.strip():
+        # one failed rebuild may be a moment's trouble; still failing at the next run
+        # (15 min, some thirty rebuild attempts later) means the page is frozen
+        again = _confirmed("api.rebuild_error", True)
+        record(FAIL if again else WARN, "api",
+               f"the crypto page's snapshot rebuild is failing"
+               f"{', and was at the previous check - its numbers are frozen' if again else ''}"
+               f": {err[:120]}")
+        return True
+    _lasting("api.rebuild_error", False)
+    started = _epoch(data.get("rebuild_started")) if data.get("rebuild_started") else None
+    if started is None:
+        return False
+    running = (_now() - started) / 60.0
+    if running > API_REBUILD_STUCK_MIN:
+        record(FAIL, "api", f"the crypto page's snapshot rebuild has been running for "
+                            f"{running:.0f} min (normally well under a minute) - it is stuck "
+                            f"and the page shows a frozen snapshot; restart PolybotDashboards")
+        return True
+    if running > API_REBUILD_SLOW_MIN:
+        record(WARN, "api", f"the crypto page's snapshot rebuild has been running for "
+                            f"{running:.0f} min (normally well under a minute)")
+        return True
+    return False
 
 
 def check_data_flow() -> None:

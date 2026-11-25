@@ -1461,3 +1461,74 @@ def test_the_data_line_reports_the_collector_log_size_not_a_row_count(results, w
     hc.check_data_flow()
     (msg,) = [m for st, sec, m in results if sec == "data" and m.startswith("stage0")]
     assert msg == "stage0 fresh (0.5 min, 2.5 MB)", msg
+
+
+# ── [api]: a snapshot rebuild that is stuck or failing (dashboards#3) ──────────
+
+PANELS = {k: {"rows": 1} for k in ("live", "paper", "cron", "stage0", "shadow", "trading",
+                                   "paper_crypto", "account")}
+
+
+def _api(world, monkeypatch, results, body):
+    monkeypatch.setattr(hc, "_listening", lambda port, host="127.0.0.1": True)
+    monkeypatch.setattr(hc, "_fetch_api", lambda: body)
+    results.clear()
+    hc.check_api()
+    return _said(results, "api")
+
+
+def test_a_dashboard_on_older_code_is_judged_as_before(results, world, monkeypatch):
+    """Shared contract: a dashboard not restarted since the pull sends neither key -
+    unknown, never a fault."""
+    body = dict(PANELS, ts="2026-11-25T11:59:00+00:00", age_s=5400.0)
+    assert [st for st, _ in _api(world, monkeypatch, results, body)] == [hc.OK]
+    idle = dict(body, rebuild_started=None, last_rebuild_error=None)
+    assert [st for st, _ in _api(world, monkeypatch, results, idle)] == [hc.OK]
+
+
+def test_a_snapshot_rebuild_that_hangs_is_named(results, world, monkeypatch):
+    """dashboards#3: a frozen snapshot served behind HTTP 200 read '[OK] api: /api/all
+    healthy' at 90 minutes old. A rebuild still running long after it should have
+    finished is the frozen page's own signature."""
+    def started(min_ago):
+        return dict(PANELS, rebuild_started=_iso(world.now - min_ago * 60),
+                    last_rebuild_error=None)
+    assert [st for st, _ in _api(world, monkeypatch, results, started(0.2))] == [hc.OK]
+    ((st, msg),) = _api(world, monkeypatch, results, started(5))
+    assert st == hc.WARN and "running for 5 min" in msg
+    ((st, msg),) = _api(world, monkeypatch, results, started(40))
+    assert st == hc.FAIL and "running for 40 min" in msg and "stuck" in msg
+
+
+def test_a_rebuild_that_keeps_failing_fails_at_the_second_run(results, world, monkeypatch):
+    """One failed rebuild is a WARN (the next request retries); still failing at the next
+    run means the page's numbers are frozen."""
+    body = dict(PANELS, rebuild_started=None, last_rebuild_error=(
+        "the snapshot rebuild could not start - RuntimeError: can't start new thread"))
+    hc._begin_run()
+    ((st, msg),) = _api(world, monkeypatch, results, body)
+    assert st == hc.WARN and "can't start new thread" in msg
+    world.next_run(15)
+    ((st, msg),) = _api(world, monkeypatch, results, body)
+    assert st == hc.FAIL and "frozen" in msg
+    world.next_run(15)                            # recovered: no finding, count restarts
+    assert [st for st, _ in _api(world, monkeypatch, results, dict(PANELS))] == [hc.OK]
+    world.next_run(15)
+    assert [st for st, _ in _api(world, monkeypatch, results, body)] == [hc.WARN]
+    # still warming because the first build failed: both are said
+    warming = {"warming": {"error": "no snapshot yet - " + body["last_rebuild_error"]},
+               "ts": "x", **body}
+    world.next_run(15)
+    said = _api(world, monkeypatch, results, warming)
+    assert [st for st, _ in said] == [hc.FAIL, hc.WARN], said
+
+
+def test_the_rebuild_keys_are_read_from_the_real_dashboard_body(results, world, monkeypatch):
+    """The key names are the dashboard's own: its _all_payload builds the body here."""
+    import time as _time
+    import lib.kalshi_dashboard as kd
+    monkeypatch.setattr(kd, "_ALL", {"payload": dict(PANELS), "t": _time.monotonic(),
+                                     "busy": False, "thread": None, "started": None,
+                                     "error": "the snapshot rebuild raised OSError: x"})
+    said = _api(world, monkeypatch, results, kd._all_payload(wait_s=0))
+    assert [st for st, _ in said] == [hc.WARN] and "rebuild is failing" in said[0][1]
