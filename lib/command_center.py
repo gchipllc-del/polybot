@@ -24,6 +24,11 @@ rules are judged ONLY on fill-checked (v4 gated) trades: before 2026-09-25 the f
 was a silent no-op, and the slice evidence says the late-longshot record lived in quotes
 nobody could fill. The all-era record is still shown.
 
+FAST POLLS. The scored block (rules, headline numbers, equity) is rebuilt on a background
+thread when a ledger or the rule registry changes, never inside a request; the parts that
+move with the clock (trader chips, news regime, watchdog verdict) are built per request.
+See "the scored block is built in the background" below.
+
 Design follows the dataviz method: the headline is a number (rules that earned an edge),
 color is reserved for identity (two series) and status (good/bad, always with an icon
 and a label), every chart has a table view, and every label is inserted as text.
@@ -34,6 +39,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -49,7 +55,6 @@ CRYPTO_LEDGER = Path(os.environ.get("PAPER_CRYPTO_LEDGER") or (DATA / "paper_cry
 HEALTH_LOG = Path(os.environ.get("POLYBOT_HEALTH_LOG") or (ROOT / "logs" / "healthcheck.log"))
 SCREEN = Path(os.environ.get("SLEEVE_DIR") or (DATA / "sleeves")) / "screen.json"
 MIN_EVENTS = 100
-_CACHE: dict = {"t": 0.0, "payload": None}
 
 
 def _load_jsonl(path: Path) -> list[dict]:
@@ -585,17 +590,169 @@ def _health_unread(e: BaseException) -> dict:
             "failing": [], "lines": [f"the watchdog verdict could not be read ({_why(e)})"]}
 
 
-def build_payload() -> dict:
+def _tail_rows(path: Path, max_bytes: int = 65536) -> list[dict] | None:
+    """The ledger's last rows, for the crypto trader chip (it wants only the newest row
+    with a time stamp). One seek + read, never the whole file. [] = no file; None = the
+    file is there but cannot be read - unknown, which is not 'no rows yet'."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            start = max(0, f.tell() - max_bytes)
+            f.seek(start)
+            data = f.read()
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    lines = data.decode("utf-8", "replace").splitlines()[1 if start else 0:]
+    rows = []
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(d, dict):
+            rows.append(d)
+    return rows
+
+
+# ── the scored block is built in the background, never inside a request ────────
+#
+# The page polls every 60 s and the payload was cached for 30 s, so the cache never
+# served a poll: every refresh re-read and re-scored both ledgers inside the request
+# (0.7 s today, 2.2-3.3 s in six months), and requests that came together each did it
+# again (three at once: 2.4 s each). Now:
+#   * the scored block (rules, headline numbers, equity) is rebuilt on a background
+#     thread, one at a time, and only when one of its inputs changed - the two ledgers or
+#     the rule registry (size and mtime) - or the last build failed, or it is older than
+#     SCORE_MAX_AGE_S. A request serves the latest block at once and never waits, except
+#     for the very first build after a start (up to FIRST_WAIT_S);
+#   * while the page is open (a request in the last WATCH_IDLE_S) a watcher looks for a
+#     changed input every WATCH_EVERY_S, so the rules shown lag the ledgers by about that
+#     plus one build - not by a whole poll;
+#   * everything that moves with the clock is built per request, as before: the trader
+#     chips (the crypto one from the ledger's last rows), the news regime - which turns
+#     'unknown' when the agent stops writing, with no file changing - the watchdog verdict
+#     and the nominations.
+# The scoring code itself (crypto_trades, score_rules, forward_stats, survivors, classify)
+# is not touched, and crypto_family - the sleeve report's view of the same family - still
+# reads the whole ledger.
+
+SCORE_MAX_AGE_S = 600.0
+FIRST_WAIT_S = 6.0
+WATCH_EVERY_S = 15.0
+WATCH_IDLE_S = 300.0
+_CACHE: dict = {"t": 0.0,          # monotonic time the latest build ended
+                "payload": None,   # the latest build: {"block", "error", "at"}, or None
+                "sig": None,       # the inputs it was built from
+                "busy": False, "thread": None, "asked": 0.0}
+_CACHE_LOCK = threading.Lock()
+
+
+def _score_inputs() -> tuple:
+    """(path, size, mtime) of everything the scored block reads. Cheap: three stats."""
+    import sleeve_paper as sp
+    out = []
+    for p in (CRYPTO_LEDGER, sp.LEDGER, sp.RULES):
+        try:
+            st = os.stat(p)
+            out.append((str(p), st.st_size, st.st_mtime_ns))
+        except OSError:
+            out.append((str(p), None, None))
+    return tuple(out)
+
+
+def _build_scored() -> None:
+    """One background build of the scored block (the only reader of both whole ledgers)."""
+    with _CACHE_LOCK:
+        seen = _CACHE["payload"]
+    sig = _score_inputs()                         # before reading: a change during the
+    at = datetime.now(timezone.utc).isoformat()   # read makes the next look rebuild
+    block, error = None, None
+    try:
+        block = _scored(_load_jsonl(CRYPTO_LEDGER))
+    except Exception as e:  # noqa: BLE001 - said in the payload's errors
+        error = f"could not be read - {_why(e)}"
+    finally:
+        with _CACHE_LOCK:
+            if _CACHE["payload"] is seen:         # not reset while we built
+                if block is not None:
+                    _GOOD.update(scored=block, at=at)
+                _CACHE.update(payload={"block": block, "error": error, "at": at}, sig=sig,
+                              t=time.monotonic())
+            _CACHE.update(busy=False)
+
+
+def _scoring() -> bool:
+    """Is a build in flight? By its thread (call with _CACHE_LOCK held)."""
+    t = _CACHE.get("thread")
+    return bool(_CACHE.get("busy")) and t is not None and t.is_alive()
+
+
+def _start_scoring() -> str | None:
+    """Start the one background build (call with _CACHE_LOCK held). The reason it could
+    not start, or None."""
+    t = threading.Thread(target=_build_scored, name="command-score", daemon=True)
+    _CACHE.update(busy=True, thread=t)
+    try:
+        t.start()
+    except Exception as e:  # noqa: BLE001 - "can't start new thread"
+        _CACHE.update(busy=False, thread=None)
+        return f"scoring could not start - {_why(e)}"
+    return None
+
+
+def _stale(sig: tuple) -> bool:
+    last = _CACHE["payload"]
+    return (last is None or last["error"] is not None or sig != _CACHE["sig"]
+            or time.monotonic() - _CACHE["t"] >= SCORE_MAX_AGE_S)
+
+
+def _latest_scored(wait_s: float) -> tuple[dict | None, str | None]:
+    """(the latest build, why there is none). Starts a background build when an input
+    changed; waits (up to wait_s) only while there has never been a build."""
+    sig = _score_inputs()
+    deadline = time.monotonic() + wait_s
+    why = None
+    while True:
+        with _CACHE_LOCK:
+            _CACHE["asked"] = time.monotonic()
+            if _stale(sig) and not _scoring():
+                why = _start_scoring() or why
+            last, busy = _CACHE["payload"], _scoring()
+        if last is not None or not busy or time.monotonic() >= deadline:
+            return last, (why or ("the first scoring is still running - refresh in a few "
+                                  "seconds" if last is None else None))
+        time.sleep(0.02)
+
+
+def _watch_once() -> bool:
+    """One look by the watcher: while the page is open, rescore as soon as an input
+    changes. True when it started a build."""
+    with _CACHE_LOCK:
+        if time.monotonic() - _CACHE["asked"] > WATCH_IDLE_S or _scoring():
+            return False
+    sig = _score_inputs()
+    with _CACHE_LOCK:
+        if _stale(sig) and not _scoring():
+            return _start_scoring() is None
+    return False
+
+
+def _watch_loop() -> None:
+    while True:
+        time.sleep(WATCH_EVERY_S)
+        try:
+            _watch_once()
+        except Exception:  # noqa: BLE001 - the next request starts a build anyway
+            pass
+
+
+def build_payload(wait_s: float = FIRST_WAIT_S) -> dict:
+    last, why = _latest_scored(wait_s)
     now = time.time()
-    if _CACHE["payload"] is not None and now - _CACHE["t"] < 30:
-        return _CACHE["payload"]
     generated = datetime.now(timezone.utc).isoformat()
     errors: list[dict] = []
-    read: dict = {}                    # the crypto ledger: the trader chips read it too
-
-    def scored() -> dict:
-        read["crypto"] = _load_jsonl(CRYPTO_LEDGER)
-        return _scored(read["crypto"])
 
     def nominations() -> list[dict]:
         rows, note = _read_nominations()
@@ -603,28 +760,28 @@ def build_payload() -> dict:
             errors.append({"panel": "nominations", "error": note})
         return rows
 
-    block, scored_at = _guarded(errors, "rules", scored, None), generated
-    if block is not None:
-        _GOOD.update(scored=block, at=generated)
-    else:
-        last = dict(_GOOD)             # one read: its block and its time belong together
-        block, scored_at = last["scored"] or dict.fromkeys(("kpi", "rules", "equity")), last["at"]
+    if last is not None and last["error"]:
+        errors.append({"panel": "rules", "error": last["error"]})
+    elif last is None:
+        errors.append({"panel": "rules", "error": why})
+    good = dict(_GOOD)                 # one read: its block and its time belong together
+    block = good["scored"] or dict.fromkeys(("kpi", "rules", "equity"))
     payload = {
         "generated": generated,
         "live_money": "OFF",
         "kpi": block["kpi"], "rules": block["rules"], "equity": block["equity"],
-        # when the three above were scored. Equal to `generated` on a good build; older
-        # = the last good values, kept because this build could not score (see errors);
-        # None = nothing has been scored yet, and the three are null.
-        "scored_at": scored_at,
+        # when the three above were scored (in the background, from the ledgers as they
+        # were then). An error for 'rules' says this is the last good block, kept because
+        # the latest build could not score; None = nothing has been scored yet, and the
+        # three are null.
+        "scored_at": good["at"],
         "traders": _guarded(errors, "traders",
-                            lambda: trader_freshness(read.get("crypto"), now), []),
+                            lambda: trader_freshness(_tail_rows(CRYPTO_LEDGER), now), []),
         "regime": _guarded(errors, "regime", regime_panel, _regime_unread),
         "health": _guarded(errors, "health", health_panel, _health_unread),
         "nominations": _guarded(errors, "nominations", nominations, []),
         "errors": errors,
     }
-    _CACHE.update(t=now, payload=payload)
     return payload
 
 
@@ -658,6 +815,9 @@ def run_dashboard(port: int = 5155):
         raise RuntimeError(f"Port {port} is already in use ({e}).")
     s.close()
     print(f"Command center -> http://localhost:{port}")
+    with _CACHE_LOCK:
+        _start_scoring()                  # the first build starts while the server boots
+    threading.Thread(target=_watch_loop, name="command-watch", daemon=True).start()
     make_app().run(host=host, port=port, debug=False, use_reloader=False)
 
 
@@ -1310,7 +1470,9 @@ function render() {
   const live = document.getElementById("live"); live.replaceChildren();
   live.appendChild(icon("dash", "var(--neutral-cell)"));
   live.appendChild(document.createTextNode(`Live money ${DATA.live_money} - paper only`));
-  document.getElementById("gen").textContent = `updated ${DATA.generated.slice(11, 19)}Z · refreshes every minute`;
+  // the rules are scored in the background when a ledger changes: say when, in words
+  const scored = DATA.scored_at ? ` · rules scored ${DATA.scored_at.slice(11, 19)}Z` : "";
+  document.getElementById("gen").textContent = `updated ${DATA.generated.slice(11, 19)}Z${scored} · refreshes every minute`;
   renderNotices(); renderKpis(); renderTraders(); renderEquity(); renderRules(); renderRegime();
   renderHealth(); renderNoms();
 }
