@@ -133,3 +133,11 @@ the old code would have written.
   order book cut off before parsing. Measured on a 73,600-row ledger and a 97 MB log:
   1.21 s and 342 MB per cycle before, 0.03 s and 45 MB after (first cycle 0.38 s); at
   368,000 rows 5.0 s and 1.5 GB before, 0.03 s and 123 MB after.
+- **Fewer wasted Kalshi requests** (crypto-trader#5, items 2 and 3). No order-book
+  lookup for a (market, rule) the ledger already holds or has closed (its entry was
+  always dropped unread), and the settled sweep runs only while some position is within
+  5 minutes of its window's close or past it (no market settles before its close). A
+  simulated day: 2,168 order-book lookups and 2,880 sweeps before, 954 and 1,340 after,
+  ledger byte-identical. The collector still sweeps every cycle (its settle rows feed the
+  dashboard and diagnostics). On the host the heartbeat's `errors` may now read lower
+  when nothing is open: those were sweeps that no longer happen.

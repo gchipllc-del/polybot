@@ -224,11 +224,13 @@ def test_a_completed_cycle_leaves_a_heartbeat_with_its_counters(tmp_path):
     assert isinstance(got["took_s"], float) and 0 <= got["took_s"] < 5
     assert [f.name for f in hb.parent.iterdir()] == [hb.name]      # no temp file left
     # the next cycle replaces it with its own numbers: one position settles
+    # (after the window closes: no market settles before that, and the trader no longer
+    # sweeps for results while none of its positions is near its close)
     settled = [{"ticker": "KXBTC15M-26NOV251215-15", "result": "yes"}]
-    cycle(p, 0.55, 1, get=exchange(0.55, settled=settled), heartbeat=hb)
+    cycle(p, 0.55, 15, get=exchange(0.55, settled=settled), heartbeat=hb)
     got = heartbeat_of(hb)
     assert (got["ts"], got["opened"], got["closed"], got["open_now"]) == (
-        (T0 + timedelta(minutes=1)).isoformat(), 0, 1, 1)
+        (T0 + timedelta(minutes=15)).isoformat(), 0, 1, 1)
 
 
 def test_a_trader_whose_every_request_fails_no_longer_looks_like_a_quiet_market(
@@ -236,8 +238,11 @@ def test_a_trader_whose_every_request_fails_no_longer_looks_like_a_quiet_market(
     """The cycle completes, raises nothing and writes no ledger row - on disk it was
     indistinguishable from a healthy trader with nothing to do, for as long as it lasted."""
     p, hb = tmp_path / "paper.jsonl", tmp_path / "hb.json"
+    pt._append([stranded(0, 0.2)], p)                # closed 12 min ago: the sweep runs
+    before = p.read_bytes()
     c = cycle(p, 0.55, get=dead, heartbeat=hb)
-    assert (c["opened"], c["closed"], c["open_now"]) == (0, 0, 0) and not p.exists()
+    assert (c["opened"], c["closed"], c["open_now"]) == (0, 0, 1)
+    assert p.read_bytes() == before
     got = heartbeat_of(hb)
     assert got["errors"] == 4                        # 2 market lists + 2 settlement sweeps
     assert got["last_error"].startswith("GET /markets: ConnectionError: Max retries")
@@ -367,9 +372,10 @@ def test_only_the_real_trader_writes_the_live_heartbeat(tmp_path, monkeypatch, l
     with pytest.raises(KeyboardInterrupt):
         pt.run_loop()
     got = heartbeat_of(hb)
-    assert got["errors"] == 4 and got["open_now"] == 2
+    # 2 market lists; no settled sweep, because neither open position is near its close
+    assert got["errors"] == 2 and got["open_now"] == 2
     line = [ln for ln in capsys.readouterr().out.splitlines() if "opened=" in ln][-1]
-    assert line.endswith("ERRORS=4")                 # the loop's own line says so too
+    assert line.endswith("ERRORS=2")                 # the loop's own line says so too
 
 
 # ── the clock and the quote lag: measured, never corrected ───────────────────
@@ -429,7 +435,8 @@ def test_quote_lag_is_the_time_from_the_clock_reading_to_each_series_quote(tmp_p
     # every 15.6 ms
     assert lag["KXBTC15M"] >= 0.06                    # the event list, then its markets
     assert lag["KXETH15M"] >= lag["KXBTC15M"] + 0.10  # + BTC's spot and ETH's two calls
-    assert heartbeat_of(hb)["took_s"] >= lag["KXETH15M"] + 0.10   # + ETH spot, 2 sweeps
+    # + ETH spot; no settled sweep: no position is near its close
+    assert heartbeat_of(hb)["took_s"] >= lag["KXETH15M"] + 0.03
 
 
 def test_a_series_whose_quotes_never_arrived_has_no_lag_rather_than_a_zero(tmp_path):
@@ -553,7 +560,9 @@ def test_counting_a_failed_request_never_replaces_its_error(tmp_path, monkeypatc
         if "x.invalid" in url:
             raise ConnectionError("down")
         return exchange(0.55)(url, params)
-    c = cycle(tmp_path / "paper.jsonl", 0.55, get=sweep_down)
+    p = tmp_path / "paper.jsonl"
+    pt._append([stranded(0, 0.2)], p)                # near its close: the sweep runs
+    c = cycle(p, 0.55, get=sweep_down)
     assert seen == ["ConnectionError", "ConnectionError"]
     assert c["opened"] == 2 and c["errors"] == 2 and c["last_error"] == "request failed"
 
@@ -664,3 +673,109 @@ def test_a_market_whose_row_lost_only_its_newline_is_not_entered_again(tmp_path)
     p.write_bytes(p.read_bytes().rstrip(b"\n"))      # the cut fell exactly on the newline
     assert cycle(p, 0.55, 1)["opened"] == 0
     assert len(opens(p)) == 2 and cycle(p, 0.55, 2)["opened"] == 0
+
+
+# ── requests the trader no longer makes, and the record they never changed ───
+
+class World:
+    """Seeded one-market-per-window world: quotes and results drawn per (series, moment)
+    and per market - never from the order of the requests, which is what differs - and
+    results visible in the settled sweep 75 s after each close. Counts every request."""
+    def __init__(self, seed=7):
+        import random
+        self.rng = lambda key: random.Random(f"{seed}|{key}")
+        self.t = T0
+        self.calls = {"orderbook": 0, "settled": 0}
+        self.res: dict = {}
+
+    def close_of(self, t):
+        base = t.replace(second=0, microsecond=0)
+        return base + timedelta(minutes=15 - base.minute % 15)
+
+    def ticker(self, s, close):
+        return f"{s}-{close.strftime('%y%b%d%H%M').upper()}-{close.minute:02d}"
+
+    def result(self, tk):
+        return self.res.setdefault(tk, self.rng(tk).choice(("yes", "no")))
+
+    def get(self, url, params=None):
+        params = params or {}
+        if url.endswith("/events"):
+            return {"events": [{"event_ticker": "EV-" + params["series_ticker"]}]}
+        if url.endswith("/markets") and "event_ticker" in params:
+            s, close = params["event_ticker"][3:], self.close_of(self.t)
+            ya = round(self.rng(f"{s}{self.t}").uniform(0.03, 0.97), 2)
+            return {"markets": [{"ticker": self.ticker(s, close), "floor_strike": 1.0,
+                                 "close_time": close.isoformat(), "yes_ask_dollars": ya,
+                                 "no_ask_dollars": round(1.02 - ya, 2)}]}
+        if url.endswith("/markets"):
+            self.calls["settled"] += 1
+            out, close = [], self.close_of(self.t) - timedelta(minutes=15)
+            while len(out) < 200 and close > T0 - timedelta(hours=3):
+                if self.t >= close + timedelta(seconds=75):
+                    tk = self.ticker(params["series_ticker"], close)
+                    out.append({"ticker": tk, "result": self.result(tk)})
+                close -= timedelta(minutes=15)
+            return {"markets": out}
+        if "coinbase" in url:
+            return {"data": {"amount": "1.0"}}
+        raise AssertionError(url)
+
+    def depth(self, ticker, side, price):
+        self.calls["orderbook"] += 1
+        return 100.0
+
+
+def run_world(path, minutes, seed=7):
+    w = World(seed)
+    for k in range(minutes):
+        w.t = T0 + timedelta(minutes=k)
+        cycle(path, None, k, get=w.get, depth_fn=w.depth)
+    return w.calls
+
+
+def test_the_skipped_lookups_and_sweeps_leave_the_ledger_byte_identical(tmp_path,
+                                                                         monkeypatch):
+    """Order-book lookups for a (market, rule) already held or closed, and settled
+    sweeps while no position is near its close, were requests whose answers were thrown
+    away. Without them the ledger must be the same to the byte."""
+    new = run_world(tmp_path / "new.jsonl", 240)
+    # the old behaviour: every in-band rule looked up, the sweep run every cycle
+    real_eval = pt.evaluate_market
+
+    def eval_everything(*a, held=None, **k):
+        return real_eval(*a, **k)
+    monkeypatch.setattr(pt, "evaluate_market", eval_everything)
+    monkeypatch.setattr(pt, "SWEEP_LEAD_S", 10 ** 9)
+    old = run_world(tmp_path / "old.jsonl", 240)
+    a, b = (tmp_path / "new.jsonl").read_bytes(), (tmp_path / "old.jsonl").read_bytes()
+    assert a == b and a.count(b'"t":"open"') > 20 and a.count(b'"t":"close"') > 20
+    # (the emulated old run still skips cycles holding nothing at all: those sweeps could
+    # settle nothing either way)
+    assert new["settled"] < old["settled"] * 0.6, (old, new)
+    assert new["orderbook"] < old["orderbook"] * 0.7, (old, new)
+
+
+def test_a_held_market_is_not_looked_up_again(tmp_path):
+    p, looked = tmp_path / "paper.jsonl", []
+
+    def depth(t, s, pr):
+        looked.append(t)
+        return 100.0
+    assert cycle(p, 0.55, 0, depth_fn=depth)["opened"] == 2 and len(looked) == 2
+    assert cycle(p, 0.56, 1, depth_fn=depth)["opened"] == 0
+    assert len(looked) == 2                          # both already held: no request
+
+
+def test_no_settled_sweep_until_a_position_nears_its_close(tmp_path):
+    p, sweeps = tmp_path / "paper.jsonl", []
+
+    def counting(url, params=None):
+        if url.endswith("/markets") and (params or {}).get("status") == "settled":
+            sweeps.append(1)
+        return exchange(0.55)(url, params)
+    cycle(p, 0.55, 0, get=counting)                  # opens 2, closing at 12:15
+    cycle(p, 0.55, 5, get=counting)                  # 12:05: nothing can have settled
+    assert sweeps == []
+    cycle(p, 0.55, 10, get=counting)                 # 12:10: within SWEEP_LEAD_S
+    assert len(sweeps) == 2

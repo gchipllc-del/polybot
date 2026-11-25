@@ -87,6 +87,11 @@ START_BANKROLL = 500.0     # paper only, for a readable equity number
 # good. The heartbeat counts them so the watchdog can say so; settling them is a
 # separate, owner-approved change (it alters which later entries are taken).
 OVERDUE_AFTER_H = 1.0
+# The settled sweep runs only once some position is within this of its window's close
+# (the close worked out from its entry row). Entries are stamped after the cycle's
+# clock reading, by up to that cycle's own duration, so the lead keeps the sweep from
+# starting later than a result could appear. Saves the requests, changes no row.
+SWEEP_LEAD_S = 300
 
 
 def _now_iso() -> str:
@@ -308,9 +313,12 @@ def _ledger(path: Path) -> _LedgerView:
 
 
 def evaluate_market(m: dict, mins_left: float, rules, bands, fee_fn,
-                    depth_fn=None, edge_fn=None) -> list[dict]:
+                    depth_fn=None, edge_fn=None, held=None) -> list[dict]:
     """Which frozen rules fire on this market right now? Returns candidate entries.
-    Pure: caller supplies market dict, remaining minutes, and an optional depth lookup."""
+    Pure: caller supplies market dict, remaining minutes, and an optional depth lookup.
+    held(ticker, rule_name) -> True leaves that rule out for this market: the caller
+    already holds (or has closed) it and would drop the entry unread, so its order-book
+    lookup - 60% of them in a simulated day - was a signed request for nothing."""
     band = None
     for name, (lo, hi) in bands.items():
         if lo <= mins_left < hi:
@@ -336,6 +344,8 @@ def evaluate_market(m: dict, mins_left: float, rules, bands, fee_fn,
             continue
         side, ask = fav if rule["side"] == "favorite" else lng
         if not (rule["lo"] <= ask < rule["hi"]):
+            continue
+        if held is not None and held(m.get("ticker"), rule["name"]):
             continue
         depth = depth_fn(m.get("ticker"), side, ask) if depth_fn else None
         fv_edge = edge_fn(side, ask, m) if edge_fn else None
@@ -364,6 +374,14 @@ def _window_close(pos: dict) -> datetime | None:
         return ts + timedelta(minutes=float(pos["mins_left"]))
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
+
+
+def _sweep_due(pos: dict, at: datetime) -> bool:
+    """Could this position's market have a settlement result at `at`? Yes from
+    SWEEP_LEAD_S before its window's close on; a row whose close cannot be worked out
+    always counts (unknown is swept, as every position was before)."""
+    close = _window_close(pos)
+    return close is None or at >= close - timedelta(seconds=SWEEP_LEAD_S)
 
 
 def overdue_positions(live: dict, now: datetime) -> dict:
@@ -518,6 +536,10 @@ def run_cycle(get=None, now=None, path: Path | None = None, depth_fn=None,
     def taken(w):
         return book.per_window.get(w, 0) + per_window.get(w, 0)
 
+    def held(ticker, rule_name):          # pass 2 drops these before reading them
+        key = (ticker, rule_name)
+        return key in live or key in seen_closed
+
     # PASS 1: gather every candidate. Nothing is committed here, because choosing the
     # best strike in a window requires seeing all of that window's strikes first.
     candidates = []
@@ -542,7 +564,8 @@ def run_cycle(get=None, now=None, path: Path | None = None, depth_fn=None,
                   "strike": m.get("floor_strike"), "spot": spot, "mins_left": mins,
                   "yes_ask": s0._dollars(m, "yes_ask"), "no_ask": s0._dollars(m, "no_ask")}
             candidates.extend(
-                evaluate_market(md, mins, rules, bands, fee_fn, depth_fn, edge_fn))
+                evaluate_market(md, mins, rules, bands, fee_fn, depth_fn, edge_fn,
+                                held=held))
 
     # PASS 2: per (window, rule), keep only the most mispriced strike(s). Ranking is by
     # the volatility model's edge — a measurement, not a fitted preference. Candidates
@@ -594,13 +617,20 @@ def run_cycle(get=None, now=None, path: Path | None = None, depth_fn=None,
     for e in new_rows:
         holding[(e["ticker"], e["rule"])] = e
     results = {}
-    for series in s0.SERIES:
-        try:
-            for m in s0.fetch_settled(series, get=get):
-                if m.get("result") in ("yes", "no"):
-                    results[m.get("ticker")] = m["result"]
-        except Exception as e:  # noqa: BLE001
-            print(f"[warn] settle sweep failed {series}: {e}")
+    # Sweep only while a position could have a result. No market settles before its
+    # window closes, so with nothing at or near its close the sweep can only return
+    # results for positions we do not hold (2,880 sweeps a day, 380 needed).
+    # `now + elapsed` is this moment on the cycle's clock; the lead covers an entry
+    # stamped late in a slow cycle, so the first sweep that can see a result still runs.
+    at = now + timedelta(seconds=time.monotonic() - t_clock)
+    if any(_sweep_due(pos, at) for pos in holding.values()):
+        for series in s0.SERIES:
+            try:
+                for m in s0.fetch_settled(series, get=get):
+                    if m.get("result") in ("yes", "no"):
+                        results[m.get("ticker")] = m["result"]
+            except Exception as e:  # noqa: BLE001
+                print(f"[warn] settle sweep failed {series}: {e}")
     closes = _settle_open(holding, results)
     new_rows.extend(closes)
     _append(new_rows, p)
@@ -832,7 +862,8 @@ def _selftest() -> int:
     assert od == {"n": 1, "oldest": "KXBTC15M-OLD-1", "oldest_h": 66.0}, od
 
     # every request failing must not look like a quiet market: the cycle completes,
-    # writes no row, and its status file says how many requests failed and why
+    # writes no row, and its status file says how many requests failed and why (2
+    # market lists; no settled sweep, since no position is anywhere near its close)
     def dead_get(url, params=None):
         raise ConnectionError("exchange unreachable")
 
@@ -843,9 +874,9 @@ def _selftest() -> int:
         with contextlib.redirect_stdout(io.StringIO()):     # the [warn] lines it prints
             cd = run_cycle(get=dead_get, now=now, path=pd_,
                            depth_fn=lambda t, s, pr: 100, heartbeat=hbd)
-        assert cd["opened"] == 0 and cd["errors"] == 4 and not pd_.exists(), cd
+        assert cd["opened"] == 0 and cd["errors"] == 2 and not pd_.exists(), cd
         hb = json.loads(hbd.read_text(encoding="utf-8"))
-        assert hb["errors"] == 4 and "exchange unreachable" in hb["last_error"], hb
+        assert hb["errors"] == 2 and "exchange unreachable" in hb["last_error"], hb
         assert hb["quote_lag_s"] == {} and hb["clock_skew_s"] is None, hb   # unknown
     # PER-WINDOW CAP: 6 strikes in ONE window must collapse to MAX_PER_WINDOW per rule,
     # and the survivor must be the one the volatility model ranked most mispriced.
