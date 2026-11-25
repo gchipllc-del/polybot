@@ -103,3 +103,19 @@ def test_follower_streams_lines_longer_than_a_chunk(tmp_path, monkeypatch):
     p = tmp_path / "l.jsonl"
     jio.append_lines(p, ["x" * 50, "y" * 3, "z" * 20])
     assert jio.Follower(p).read_new() == (True, ["x" * 50, "y" * 3, "z" * 20])
+
+
+def test_follower_reads_in_linear_time(tmp_path):
+    """Each line used to be sliced off the front of the pending chunk, copying the rest
+    of the chunk every time: 3.3 s to follow a 96 MB collector log that a plain read
+    iterates in 0.05 s, paid on every first pass and every full re-read. Now ~one copy."""
+    import time
+    p = tmp_path / "f.jsonl"
+    p.write_bytes(b"".join(b'{"i":%07d}\n' % i for i in range(60000)))     # 840 kB
+    f = jio.Follower(p)
+    t0 = time.perf_counter()
+    _, lines = f.poll()
+    n = sum(1 for _ in lines)
+    took = time.perf_counter() - t0
+    assert n == 60000 and f.offset == p.stat().st_size
+    assert took < 0.25, took                   # was 0.6 s here; now about 0.02 s
