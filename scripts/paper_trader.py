@@ -120,18 +120,64 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# The Hermes overlay is RETIRED (owner decision E, approved 2026-11-25): its daily job
+# is no longer registered and the trader no longer consults hermes for rules. One case
+# is kept exactly as it was, because all rules share MAX_CONCURRENT and dropping an
+# active rule would change which frozen-rule entries are taken: if the overlay file
+# (the one `hermes.py apply` writes) holds active rules when the trader starts, they
+# keep trading - re-read every cycle as before, so `hermes.py retire` still takes them
+# out - with one loud warning per start and `overlay_rules` in the heartbeat. With no
+# file, or no active rule in it at start, the overlay is never read again.
+HERMES_OVERLAY = Path(os.environ.get("HERMES_OVERLAY")
+                      or (ROOT / "config" / "hermes_rules.json"))
+_OVERLAY_KEYS = ("name", "band", "side", "lo", "hi")
+_OVERLAY: dict = {"decided": False, "active": False}
+
+
+def _overlay_rules(path: Path) -> list[dict]:
+    """The overlay file's active rules, read as hermes read it: a JSON list, anything
+    unreadable is no rules; each rule needs name/band/side/lo/hi."""
+    try:
+        if not path.exists():
+            return []
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [r for r in data if isinstance(r, dict) and all(k in r for k in _OVERLAY_KEYS)]
+
+
+def _overlay_count(rules) -> int | None:
+    """How many of this cycle's rules are not frozen ones (Hermes overlay), for the
+    heartbeat; None if it cannot be told."""
+    try:
+        import shadow_book as sb
+        frozen = {r["name"] for r in sb.RULES}
+        return sum(1 for r in rules if r.get("name") not in frozen)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _rules():
-    """Frozen pre-registered rules + any ACTIVE Hermes overlay rules. The frozen set is
-    never modified (it is the permanent control group); Hermes rules were validated by
-    train/holdout/CI gates, applied explicitly, and trade as v3 under their own names so
-    their forward record stays separable and they can be retired individually."""
+    """Frozen pre-registered rules, plus - only if the overlay held active rules when
+    this process started - those Hermes overlay rules (see HERMES_OVERLAY above). The
+    frozen set is never modified (it is the permanent control group); overlay rules
+    trade as v3 under their own names so their record stays separable."""
     import shadow_book as sb
     rules = list(sb.RULES)
     try:
-        import hermes
-        for r in hermes.active_rules():
-            if all(k in r for k in ("name", "band", "side", "lo", "hi")):
-                rules.append(r)
+        if not _OVERLAY["decided"]:
+            found = _overlay_rules(HERMES_OVERLAY)
+            _OVERLAY.update(decided=True, active=bool(found))
+            if found:
+                print(f"[WARN] {len(found)} Hermes overlay rule(s) active in "
+                      f"{HERMES_OVERLAY}: "
+                      f"{', '.join(str(r['name']) for r in found)} - still traded, sharing "
+                      f"the {MAX_CONCURRENT}-position cap. Hermes is retired; retire them "
+                      f"with `py scripts/hermes.py retire <name>` (they stop at once).")
+        if _OVERLAY["active"]:
+            rules += _overlay_rules(HERMES_OVERLAY)
     except Exception:  # noqa: BLE001
         pass          # a broken overlay must never stop the frozen rules from trading
     return rules, sb.BANDS, sb.kalshi_taker_fee
@@ -579,6 +625,7 @@ def run_cycle(get=None, now=None, path: Path | None = None, depth_fn=None,
     import stage0_collector as s0
     t_start = time.monotonic()
     rules, bands, fee_fn = _rules()
+    overlay_n = _overlay_count(rules)
     p = path or LEDGER
     raw_get = get or s0._get
     now = now or datetime.now(timezone.utc)
@@ -737,6 +784,7 @@ def run_cycle(get=None, now=None, path: Path | None = None, depth_fn=None,
                "clock_skew_s": _clock_skew(s0, t_start), "quote_lag_s": quote_lag,
                "overdue": _overdue(still_open, now),
                "stranded_settled": stranded_settled, "unresolved": unresolved,
+               "overlay_rules": overlay_n,
                "took_s": round(time.monotonic() - t_start, 3)}
     if heartbeat is not None:           # after the ledger, and never able to fail a cycle
         hb = {"ts": _utc_iso(now), "took_s": summary["took_s"],
@@ -746,6 +794,8 @@ def run_cycle(get=None, now=None, path: Path | None = None, depth_fn=None,
               "clock_skew_s": summary["clock_skew_s"], "quote_lag_s": quote_lag,
               "stranded_settled": stranded_settled,
               "strategy_version": STRATEGY_VERSION}
+        if overlay_n is not None:
+            hb["overlay_rules"] = overlay_n
         if unresolved:                      # a result that is neither yes nor no
             hb["unresolved"] = unresolved
         if summary["overdue"] is not None:   # readers take a missing key as "unknown";

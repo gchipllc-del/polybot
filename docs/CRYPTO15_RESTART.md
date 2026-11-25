@@ -189,3 +189,15 @@ the old code would have written.
   `py scripts\stage0_collector.py snapshot` adds one on demand; `trend` and `report` work
   as before. Collection itself is unchanged. On the host the history file simply stops
   growing (healthcheck only counts its rows).
+- **Hermes overlay hook retired** (crypto-trader#3 option C, owner decision E, approved
+  2026-11-25). The trader no longer asks `hermes` for rules each cycle. Because every rule
+  shares the 8-position cap, removing an *active* overlay rule would change which
+  frozen-rule entries are taken, so one case is kept exactly as it was: if
+  `config\hermes_rules.json` (or `HERMES_OVERLAY`) holds active rules when the trader
+  starts, they keep trading (re-read every cycle, so `py scripts\hermes.py retire <name>`
+  still stops them at once), with one `[WARN] ... Hermes overlay rule(s) active` line per
+  start and `overlay_rules` = their count in the heartbeat. With no file, or none active,
+  at start the overlay is never read again (`overlay_rules: 0`). **Host check:** look at
+  the heartbeat's `overlay_rules` after the restart; if it is not 0, decide whether to
+  retire those rules (retiring changes the shared cap, so it is the owner's call).
+  PolybotHermes itself is unregistered by the watchdog change, not here.

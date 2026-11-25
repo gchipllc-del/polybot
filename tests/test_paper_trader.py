@@ -229,7 +229,7 @@ def test_a_completed_cycle_leaves_a_heartbeat_with_its_counters(tmp_path):
                    "open_now": 2, "skipped": {}, "ungated": 0, "errors": 0,
                    "last_error": None, "clock_skew_s": None,
                    "overdue": {"n": 0, "oldest": None, "oldest_h": None},
-                   "stranded_settled": 0, "strategy_version": 5}
+                   "stranded_settled": 0, "strategy_version": 5, "overlay_rules": 0}
     assert sorted(lag) == ["KXBTC15M", "KXETH15M"]
     assert isinstance(got["took_s"], float) and 0 <= got["took_s"] < 5
     assert [f.name for f in hb.parent.iterdir()] == [hb.name]      # no temp file left
@@ -909,3 +909,68 @@ def test_entries_after_a_collector_gap_carry_the_one_minute_fair_value(tmp_path,
     want = edge_for(entry["side"], 0.55, 101100.0, 101000.0, sigma, entry["mins_left"])
     assert entry["fv_v"] == 2 and entry["fv_edge"] == round(want, 4)
     assert 0.0004 < sigma < 0.0008
+
+
+# ── the Hermes overlay is retired (owner decision E) ─────────────────────────
+
+_real_rules = pt._rules
+
+
+@pytest.fixture
+def overlay(tmp_path, monkeypatch, capsys):
+    """The trader's real _rules, a fresh start, and an overlay file of our choosing."""
+    path = tmp_path / "config" / "hermes_rules.json"
+    monkeypatch.setattr(pt, "_rules", _real_rules)
+    monkeypatch.setattr(pt, "HERMES_OVERLAY", path)
+    monkeypatch.setattr(pt, "_OVERLAY", {"decided": False, "active": False})
+    asked = []
+
+    class Hermes:                                    # stands in for scripts/hermes.py
+        @staticmethod
+        def active_rules():
+            asked.append(1)
+            return [HX]
+    monkeypatch.setitem(sys.modules, "hermes", Hermes)
+    return path, asked
+
+
+HX = {"name": "HX_test", "band": ">10min", "side": "favorite", "lo": 0.50, "hi": 0.60,
+      "v": 3}
+FROZEN = {r["name"] for r in sb.RULES}
+
+
+def test_with_no_active_overlay_the_hermes_hook_is_gone(overlay, tmp_path, capsys):
+    """Before, every cycle imported hermes and merged whatever it returned. Now, with
+    no overlay file (or none active in it) at start, hermes is never asked and the
+    rules are exactly the frozen set."""
+    path, asked = overlay
+    for _ in range(3):
+        assert {r["name"] for r in pt._rules()[0]} == FROZEN
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps([HX]), encoding="utf-8")   # written after the start
+    assert {r["name"] for r in pt._rules()[0]} == FROZEN
+    assert asked == [] and "Hermes" not in capsys.readouterr().out
+    hb = tmp_path / "hb.json"
+    cycle(tmp_path / "paper.jsonl", 0.55, heartbeat=hb)
+    assert heartbeat_of(hb)["overlay_rules"] == 0
+
+
+def test_an_overlay_active_at_start_keeps_trading_exactly_as_before(overlay, tmp_path,
+                                                                    capsys):
+    """Removing an active rule would change the frozen rules' entries too (they share
+    the 8-position cap), so one active at start keeps trading - loudly, once."""
+    path, asked = overlay
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps([HX, {"name": "half"}, "junk"]), encoding="utf-8")
+    p, hb = tmp_path / "paper.jsonl", tmp_path / "hb.json"
+    cycle(p, 0.55, 0, heartbeat=hb)
+    out = capsys.readouterr().out
+    assert out.count("Hermes overlay rule(s) active") == 1 and "HX_test" in out
+    assert heartbeat_of(hb)["overlay_rules"] == 1
+    hx = [r for r in pt._load(p) if r.get("rule") == "HX_test"]
+    assert len(hx) == 2 and all(r["v"] == 3 for r in hx)       # its own stamp, as before
+    cycle(p, 0.55, 1, heartbeat=hb)
+    assert "overlay rule(s) active" not in capsys.readouterr().out     # once per start
+    path.write_text("[]", encoding="utf-8")                    # `hermes.py retire`
+    assert {r["name"] for r in pt._rules()[0]} == FROZEN
+    assert asked == []                                         # read from the file itself
