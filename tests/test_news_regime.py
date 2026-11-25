@@ -683,3 +683,94 @@ def test_unbilled_ai_failures_still_retry_every_hour(tmp_path):
         raise RuntimeError("no credentials")
     _hourly_ai_runs(tmp_path, "nocreds", range(3), no_credentials)
     assert len(factory_calls) == 3
+
+
+# ── a run always ends (news-health#3) ─────────────────────────────────────────
+
+def _in_thread(fn, limit_s=10.0):
+    """Run fn in a thread; (finished, its result). A run that never ends must fail the
+    test, not hang it."""
+    import threading
+    box = {}
+    t = threading.Thread(target=lambda: box.setdefault("out", fn()), daemon=True)
+    t.start()
+    t.join(limit_s)
+    return not t.is_alive(), box.get("out")
+
+
+def test_one_feed_that_never_finishes_does_not_hang_the_run(tmp_path, monkeypatch):
+    """A feed that trickles a byte every few seconds never trips requests' read timeout,
+    and it held the hourly run inside the sweep for as long as anyone watched (1,500 s):
+    no regime row, every later hourly start skipped (IgnoreNew), every paper entry
+    stamped 'unknown'. Past its deadline it now counts as failed, like any dead feed,
+    and the row is written."""
+    import threading
+    release = threading.Event()
+
+    def fetch(url):
+        if url == "drip":
+            release.wait()                        # still downloading...
+        return na._RSS
+
+    monkeypatch.setattr(nr, "FEED_DEADLINE_S", 0.3)
+    p = tmp_path / "r.jsonl"
+    try:
+        done, row = _in_thread(lambda: nr.run_once(
+            NOW, feeds=[("A", "a"), ("Drip", "drip"), ("B", "b")], fetch=fetch,
+            calendar=[], spots={}, history=[], ai=False, path=p, pause_s=0))
+    finally:
+        release.set()
+    assert done, "the run is still inside the sweep"
+    h = row["votes"]["headlines"]
+    assert (h["feeds_ok"], h["feeds_failed"]) == (2, 1)
+    assert nr.load_history(p)[-1]["ts"] == NOW.isoformat()
+
+
+def test_a_feed_that_answers_in_time_is_unchanged(monkeypatch):
+    """The deadline only cuts a feed still downloading at it: a feed that answers, or
+    fails, inside it is counted exactly as before - errors included."""
+    assert nr.fetch_with_deadline(lambda u: b"body", "u", 5.0) == b"body"
+    with pytest.raises(ValueError):
+        nr.fetch_with_deadline(lambda u: (_ for _ in ()).throw(ValueError("x")), "u", 5.0)
+    assert nr.fetch_with_deadline(lambda u: b"direct", "u", None) == b"direct"
+    assert nr.FEED_DEADLINE_S >= 30.0         # well past a healthy feed's 1-2 s
+
+
+def test_past_the_sweep_deadline_the_remaining_feeds_count_as_failed():
+    """Thirty-five feeds each just under their own deadline would still take 17 min; the
+    sweep stops fetching at its own deadline so the row is written inside the run's."""
+    t = [0.0]
+    fetched = []
+
+    def fetch(url):
+        fetched.append(url)
+        t[0] += 4.0                               # every feed takes 4 s
+        return na._RSS
+    sw = nr.sweep_headlines([(f"F{i}", f"u{i}") for i in range(10)], fetch=fetch,
+                            now=NOW, pause_s=0, feed_deadline_s=None,
+                            sweep_deadline_s=10.0, clock=lambda: t[0])
+    assert fetched == ["u0", "u1", "u2"]          # 0, 4, 8 s in; at 12 s the time is up
+    assert (sw["feeds_ok"], sw["feeds_failed"]) == (3, 7)
+
+
+def test_the_run_ends_itself_at_its_deadline():
+    """Task Scheduler's time limit does not apply to a run started on demand (the
+    installer starts every task that way), so news_agent.py run carries its own."""
+    import io
+    import threading
+    fired, err = threading.Event(), io.StringIO()
+    codes = []
+    na.arm_run_deadline(0.05, exit_fn=lambda c: (codes.append(c), fired.set()), err=err)
+    assert fired.wait(5.0)
+    assert codes == [na.RUN_DEADLINE_EXIT] and "ended by its deadline" in err.getvalue()
+    assert nr.SWEEP_DEADLINE_S + 2 * 120 < nr.RUN_DEADLINE_S   # sweep + the AI's worst case
+
+
+def test_a_regime_row_is_never_glued_onto_a_torn_line(tmp_path):
+    """A run ended mid-write leaves a line without its newline; the next hour's row used
+    to be appended onto it, and both were lost to every reader."""
+    p = tmp_path / "r.jsonl"
+    p.write_text('{"t": "regime", "ts": "2026-11-16T13:00', encoding="utf-8")
+    nr.run_once(NOW, feeds=[], fetch=lambda u: b"", calendar=[], spots={}, history=[],
+                ai=False, path=p, pause_s=0)
+    assert [r["ts"] for r in nr.load_history(p)] == [NOW.isoformat()]

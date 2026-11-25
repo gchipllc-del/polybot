@@ -21,7 +21,7 @@ $tasks = @(
     # and restart anything dead. This is the layer that makes breakage self-correcting
     # instead of something you discover days later.
     @{ Name = "PolybotHealth";     Args = "scripts\healthcheck.py --repair --quiet --log --fast";
-       Every = 15 },
+       Every = 15; LimitMin = 10 },
     # Hermes: daily bounded-optimizer review. READ-ONLY - it can only write proposals;
     # activating one always requires a human running `hermes.py apply <name>`.
     @{ Name = "PolybotHermes";     Args = "scripts\hermes.py review";
@@ -29,8 +29,11 @@ $tasks = @(
     # News agent: hourly good-day / cautious-day regime (lib/news_regime.py). Writes
     # data\news_regime.jsonl; the paper trader stamps each entry with it. Runs and
     # exits, so it reads "Ready" between runs - that is normal, like PolybotHealth.
+    # A run that never ends used to block every later hourly start (IgnoreNew), so this
+    # run-and-exit task gets a real time limit; news_agent.py also ends itself after
+    # 15 min, because Windows skips the limit for a run started on demand.
     @{ Name = "PolybotNews";       Args = "scripts\news_agent.py run --quiet";
-       Every = 60 },
+       Every = 60; LimitMin = 20 },
     # Multi-sleeve forward paper trader (scripts\sleeve_paper.py): pre-registered rules on
     # every sleeve worth watching, same fill gate as PolybotPaper. Long-running, like it.
     @{ Name = "PolybotSleeves";    Args = "scripts\sleeve_paper.py run" }
@@ -64,9 +67,12 @@ foreach ($t in $tasks) {
     $everyMin = if ($t.Every) { [int]$t.Every } else { 10 }
     $tRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
         -RepetitionInterval (New-TimeSpan -Minutes $everyMin)
+    # The long-running bots may run for ever; a run-and-exit task (LimitMin) may not.
+    $limit = if ($t.LimitMin) { New-TimeSpan -Minutes ([int]$t.LimitMin) } `
+             else { New-TimeSpan -Days 3650 }
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
-        -ExecutionTimeLimit (New-TimeSpan -Days 3650) -MultipleInstances IgnoreNew `
+        -ExecutionTimeLimit $limit -MultipleInstances IgnoreNew `
         -StartWhenAvailable
     Register-ScheduledTask -TaskName $t.Name -Action $action -Trigger $tLogon, $tRepeat `
         -Settings $settings -Force | Out-Null

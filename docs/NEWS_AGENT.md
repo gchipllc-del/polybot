@@ -67,6 +67,17 @@ on war and violence headline days, which is exactly when they would repeat. Fail
 that cost nothing (network down, no key or model set) are simply tried again the next
 hour.
 
+**Every run ends (2026-11-25, audit news-health#3).** A feed that trickled a byte every
+few seconds never tripped the per-read timeout and held the hourly run for good; the
+task (IgnoreNew) then skipped every later start and every paper entry was stamped
+`unknown`. Now a feed still downloading 30 s after its request began counts as failed,
+like any dead feed; after 10 min the sweep stops fetching and the remaining feeds count
+as failed; and `news_agent.py run` ends itself after 15 min (exit code 3, no row that
+hour). `install_autostart.ps1` gives PolybotNews a 20-minute task limit (PolybotHealth
+10). A healthy feed answers in 1-2 s, so no healthy run changes; only a feed still
+downloading at 30 s is now counted as failed instead of hanging the run. **On the
+host:** re-run `install_autostart.ps1` once to apply the limits.
+
 **Keep `config/news_calendar.yaml` current**, from the Fed's FOMC calendar and the BLS
 release schedule. It is the one input the agent cannot discover for itself. Anything
 in it the agent cannot read (an unparseable date, an impact other than

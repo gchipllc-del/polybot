@@ -77,6 +77,18 @@ AI_EVERY_H = 6.0             # cost control: at most one billed AI call per 6h -
                              # is reused that long, a billed failure waits it out
 AI_TOP_HEADLINES = 25
 
+# ── wall-clock limits on a run (news-health#3). requests' timeout bounds each READ, not a
+# download: a feed sending one byte every few seconds held the hourly run for good, and
+# the scheduled task (IgnoreNew) then skipped every later start. A feed that has not
+# finished FEED_DEADLINE_S after its request began counts as failed, like any dead feed
+# (a healthy feed takes 1-2 s; requests' own worst case short of a trickle is 8 s to
+# connect + 8 s to the first byte). Past SWEEP_DEADLINE_S the remaining feeds are not
+# fetched and count as failed too, so a regime row is still written. news_agent.py run
+# also exits after RUN_DEADLINE_S whatever is still going (the AI call included).
+FEED_DEADLINE_S = 30.0
+SWEEP_DEADLINE_S = 600.0
+RUN_DEADLINE_S = 900.0
+
 # ── the risk lexicon: (category, weight, pattern). Word-bounded on purpose - "war"
 # must not match "Warner", "Fed" must not match "fed up". Pinned by tests.
 _LEXICON = [
@@ -221,22 +233,63 @@ def _http_get_bytes(url: str, timeout: float = 8.0) -> bytes:
     return r.content
 
 
+class FeedTimeout(TimeoutError):
+    """A feed still downloading at its deadline."""
+
+
+def fetch_with_deadline(fetch, url: str, limit_s: float | None) -> bytes:
+    """fetch(url), but give up `limit_s` seconds after it began. The fetch runs in a
+    daemon thread (a deadline checked between chunks does not help: the chunk read
+    itself is what waits); a thread still running is abandoned and dies with the
+    process. limit_s None = call fetch directly."""
+    if limit_s is None:
+        return fetch(url)
+    import threading
+    box: dict = {}
+
+    def work():
+        try:
+            box["body"] = fetch(url)
+        except BaseException as e:  # noqa: BLE001 - handed to the caller below
+            box["err"] = e
+    t = threading.Thread(target=work, name="news-feed-fetch", daemon=True)
+    t.start()
+    t.join(limit_s)
+    if t.is_alive():
+        raise FeedTimeout(f"feed still downloading after {limit_s:g} s")
+    if "err" in box:
+        raise box["err"]
+    return box["body"]
+
+
 def sweep_headlines(feeds: list | None = None, fetch=_http_get_bytes,
-                    now: datetime | None = None, pause_s: float = 0.2) -> dict:
+                    now: datetime | None = None, pause_s: float = 0.2,
+                    feed_deadline_s="default", sweep_deadline_s="default",
+                    clock=time.monotonic) -> dict:
     """Fetch every feed once; keep recent, deduplicated headlines. Returns the
     headlines plus feed health, so a dead network reads as 'no data', not 'calm'. A
-    feed counts as ok only if its body parses to at least one item."""
+    feed counts as ok only if its body parses to at least one item. A feed past its
+    deadline, and every feed left when the sweep's own deadline passes, counts as
+    failed (see FEED_DEADLINE_S)."""
     now = now or _utcnow()
+    if feed_deadline_s == "default":           # read at call time (None = no limit)
+        feed_deadline_s = FEED_DEADLINE_S
+    if sweep_deadline_s == "default":
+        sweep_deadline_s = SWEEP_DEADLINE_S
     if feeds is None:
         from lib.news_feeds import feeds_by_category
         feeds = feeds_by_category("markets") + feeds_by_category("macro")
     seen: set[str] = set()
     kept: list[dict] = []
     ok = failed = 0
+    began = clock()
     for f in feeds:
         name, url = (f.name, f.url) if hasattr(f, "url") else (f[0], f[1])
+        if sweep_deadline_s is not None and clock() - began >= sweep_deadline_s:
+            failed += 1                    # out of time: not fetched, counted as failed
+            continue
         try:
-            items = parse_feed(fetch(url), name)
+            items = parse_feed(fetch_with_deadline(fetch, url, feed_deadline_s), name)
         except Exception:  # noqa: BLE001 - one dead feed must never stop the sweep
             failed += 1
             continue
@@ -706,9 +759,10 @@ def run_once(now: datetime | None = None, *, feeds=None, fetch=_http_get_bytes,
     row = {"t": "regime", "v": AGENT_VERSION, "ts": now.isoformat(), "day_et": today,
            "regime": regime, "mult": SIZE_MULT[regime], "reasons": reasons,
            "votes": votes, "top_headlines": [h["title"] for h in reading["top"][:8]]}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(row, separators=(",", ":"), default=str) + "\n")
+    # one write, and never onto a torn line (lib.jsonl_io): a run ended by its deadline
+    # mid-write must not cost the next hour's row as well
+    from lib.jsonl_io import append_lines
+    append_lines(path, [json.dumps(row, separators=(",", ":"), default=str)])
     return row
 
 
