@@ -334,4 +334,9 @@ events, more 30-minute bets). That is expected; the tables are the Nov 16 record
 On the host, after pulling: run `stations` once and check it prints a line per station
 and `topped up` the files from Nov 16.
 
-If `sleeve_scan.py backfill` stops on `429 Too Many Requests`, re-run it (resumable).
+`sleeve_scan.py backfill` waits out a `429 Too Many Requests`, a 5xx, a timeout or a
+dropped connection by itself (8 tries over about a minute and a half per request, one
+`[wait]` line per retry; since 2026-11-25). A market it still could not fetch is named and
+counted, and the run ends with `NOT COMPLETE` and exit code 1; re-run the same command
+and it fetches only what is missing. Three requests given up on in a row stop the run
+(Kalshi or the network is down) - re-run it later.
