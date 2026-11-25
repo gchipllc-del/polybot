@@ -1037,11 +1037,16 @@ def test_a_rule_using_half_its_slots_keeps_the_every_cycle_poll(tmp_path):
     assert (s2["opened"], s2["skipped"], s2["closed"]) == (1, {}, 0)    # not an hour later
 
 
-def test_an_overdue_market_is_asked_about_when_any_holder_cannot_wait(tmp_path):
+@pytest.mark.parametrize("first", ["ROOMY", "FULL"])
+def test_an_overdue_market_is_asked_about_when_any_holder_cannot_wait(tmp_path, first):
+    """Whichever holder comes first in the ledger: the rule that cannot wait (FULL, at
+    25 open) must keep the every-cycle poll even when the one that can is read last."""
     rp, lp = tmp_path / "rules.jsonl", tmp_path / "ledger.jsonl"
     favorites(rp, "ROOMY", ["S"])
     favorites(rp, "FULL", ["T"])
     shared = [held("X-E1-A", "ROOMY", closed_h=-30), held("X-E1-A", "FULL", closed_h=-30)]
+    if first == "FULL":
+        shared.reverse()
     sp._append(lp, shared + [held(f"T-E{i}-A", "FULL", closed_h=+5) for i in range(24)])
     answers, calls, state = {}, [], {}
     _two_hours(_results(answers, calls), rp, lp, state, cycles=5)
