@@ -64,6 +64,8 @@ def results(monkeypatch):
     out = []
     monkeypatch.setattr(hc, "_results", out)
     monkeypatch.setattr(hc, "_scan_memo", {}, raising=False)
+    monkeypatch.setattr(hc, "_tail_memo", {}, raising=False)
+    monkeypatch.setattr(hc, "_ledger_memo", {}, raising=False)
     return out
 
 
@@ -1344,3 +1346,118 @@ def test_the_lock_probe_tells_a_held_lock_from_a_free_one(tmp_path, monkeypatch)
                          msvcrt_mod=FakeMsvcrt(errno.EACCES)) is True
     assert hc._lock_held("paper_trader", windows=True,
                          msvcrt_mod=FakeMsvcrt(errno.ENOLCK)) is None
+
+
+# ── the collector log is read as its tail (news-health#4) ─────────────────────
+
+def _obs(series, t, **kw):
+    return dict({"t": "obs", "ts": _iso(t), "series": series,
+                 "ticker": f"{series}-{int(t)}", "yes_ask": 0.5, "no_ask": 0.52,
+                 "yes_bid": 0.48, "no_bid": 0.5, "spot": 100.0, "strike": 100.0,
+                 "book": {"yes": [[0.5, 10]]}}, **kw)
+
+
+def _collector(world, monkeypatch, days=6.0, step_min=10.0, skip=None):
+    """A collector log of two series, one row each every `step_min`, ending now; `skip`
+    = (series, from_h, to_h ago) leaves a hole in one series (or both, series None)."""
+    rows, t = [], world.now - days * DAY
+    while t <= world.now:
+        for s in ("KXBTC15M", "KXETH15M"):
+            h = (world.now - t) / HOUR
+            if skip and (skip[0] in (None, s)) and skip[2] >= h > skip[1]:
+                continue
+            rows.append(_obs(s, t))
+        t += step_min * 60
+    p = _ledger(world.path("stage0_crypto.jsonl"), rows)
+    import diagnostics as dg
+    monkeypatch.setattr(dg, "STAGE0", p)
+    monkeypatch.setattr(dg, "LEDGER", world.path("paper_crypto15.jsonl"))
+    monkeypatch.setattr(dg, "SLEEVE_LEDGER", world.path("paper_sleeves.jsonl"))
+    return p, rows
+
+
+def _model_fails(results):
+    return [m.split(":")[0] for st, sec, m in results if sec == "model" and st == hc.FAIL]
+
+
+def test_the_model_check_never_parses_the_whole_collector_log(results, world, monkeypatch):
+    """news-health#4: diagnostics._load turned every row of the collector log into a dict
+    every 15 minutes (8-10 s and 1.2 GB on the host, MemoryError under a 1 GB cap) to
+    judge its last 24 hours. Now only a tail reaching 48 h back is parsed - and only once
+    for [depth] and [model] together."""
+    import diagnostics as dg
+    _, rows = _collector(world, monkeypatch, days=6.0)
+    monkeypatch.setattr(hc, "STAGE0_TAIL_START", 20_000)
+    loaded, parsed = [], []
+    real_load, real_parse = dg._load, getattr(hc, "_parse_rows", None)
+    monkeypatch.setattr(dg, "_load", lambda p: loaded.append(Path(p)) or real_load(p))
+    if real_parse:
+        monkeypatch.setattr(hc, "_parse_rows",
+                            lambda lines: parsed.append(1) or real_parse(lines))
+    hc.check_depth_coverage()
+    hc.check_model_integrity()
+    assert hc.STAGE0_LOG not in loaded, "the whole collector log was parsed"
+    assert _model_fails(results) == []
+    tail = hc._stage0_tail()
+    span_h = (_epoch_of(tail[-1]) - _epoch_of(tail[0])) / HOUR
+    assert 48 <= span_h < 96 and len(tail) < len(rows) / 2, (span_h, len(tail))
+    assert len(parsed) <= 4                       # 20 kB, 40, 80, ...: one growth, once
+
+
+def test_the_tail_still_sees_every_alarm_the_full_read_raised(results, world, monkeypatch):
+    """The verifier's one difference: ONE series missing for 12 days and back 23 h ago
+    while the other kept running. Its last row before the hole lies before the tail, so
+    D2 saw no hole; the tail now fetches that row. A series that is merely new is not a
+    hole, and a hole that closed more than a day ago is history, as in the full read."""
+    import diagnostics as dg
+    monkeypatch.setattr(hc, "STAGE0_TAIL_START", 20_000)
+
+    def verdicts(**kw):
+        _collector(world, monkeypatch, days=16.0, **kw)
+        results.clear()
+        hc.check_model_integrity()
+        full = [n for n, ok, _ in dg.run_all(dg._load(hc.STAGE0_LOG), []) if not ok]
+        return _model_fails(results), full
+
+    mine, full = verdicts(skip=("KXETH15M", 23, 23 + 288))
+    assert mine == full == ["D2 collector gaps"], (mine, full)
+    assert any("KXETH15M 288.2h hole" in m for st, _, m in results if st == hc.FAIL), results
+    assert verdicts(skip=(None, 23, 23 + 288)) == (["D2 collector gaps"],) * 2
+    assert verdicts(skip=("KXETH15M", 30, 30 + 288)) == ([], [])     # history only
+    assert verdicts(skip=("KXETH15M", 23, 16 * 24 + 1)) == ([], [])  # a NEW series
+
+
+def test_a_collector_log_replaced_between_two_reads_is_read_afresh(results, world,
+                                                                  monkeypatch):
+    """The collector now replaces its log once a day (rows past 30 days go to
+    data/archive). Every read is one open + read + close; a tail grown across the
+    replace simply reads the new, shorter file, and the byte search for a row before
+    the tail gives up on a file that is no longer the one it read."""
+    p, rows = _collector(world, monkeypatch, days=6.0)
+    monkeypatch.setattr(hc, "STAGE0_TAIL_START", 20_000)
+    real = hc._read_tail
+    calls = []
+
+    def replace_after_first(path, n):
+        got = real(path, n)
+        if not calls:                             # rotation lands between two attempts
+            short = path.with_name("rotated.tmp")
+            _ledger(short, rows[-50:])
+            os.replace(short, path)
+        calls.append(n)
+        return got
+    monkeypatch.setattr(hc, "_read_tail", replace_after_first)
+    tail = hc._stage0_tail()
+    assert len(calls) == 2 and tail == rows[-50:]
+    assert hc._last_obs_before(p, 10, b"not these bytes", __import__("re").compile(b"x")) is None
+    monkeypatch.setattr(hc, "_read_tail", real)
+    p.unlink()                                    # gone between two runs: nothing, no error
+    assert hc._stage0_tail() == []
+
+
+def test_the_data_line_reports_the_collector_log_size_not_a_row_count(results, world):
+    """Counting rows read the whole log a second time; its size says as much."""
+    world.write("stage0_crypto.jsonl", "x" * 2_500_000 + "\n", age_min=0.5)
+    hc.check_data_flow()
+    (msg,) = [m for st, sec, m in results if sec == "data" and m.startswith("stage0")]
+    assert msg == "stage0 fresh (0.5 min, 2.5 MB)", msg

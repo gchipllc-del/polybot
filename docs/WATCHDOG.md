@@ -1,0 +1,37 @@
+# Watchdog (`scripts/healthcheck.py`) - change notes
+
+The watchdog runs every 15 minutes as `PolybotHealth`
+(`healthcheck.py --repair --quiet --log --fast`) and writes one line per run to
+`logs/healthcheck.log`, plus detail for anything that is not OK. These notes record what
+changed in it and what to look at on the host afterwards. Nothing here changes a trade,
+a price, a size or a score: the watchdog only reads.
+
+## 2026-11-25 - audit wave 2
+
+### The collector log is read as its tail (news-health#4)
+
+Before: `[model]` parsed every row of `data/stage0_crypto.jsonl` every run to judge its
+last 24 hours (8-10 s and 1.2 GB at today's size; about 50 s and 5.7 GB at five times
+that, and `MemoryError` under a 1 GB cap). Now `[depth]` and `[model]` share one parse
+of the log's tail: the last 8 MB, doubled until it reaches 48 h before the newest row.
+The one case a tail cannot see by itself - one series missing for days and back within
+the last day - is found by a byte search for that series' last row before the tail.
+Measured on synthetic host-sized data (the four file checks together):
+
+| log size | before | after |
+|---|---|---|
+| 100 MB (today) | 8.0-8.4 s, 1,156 MB | 1.3 s, 242 MB |
+| 500 MB (5x) | 40.1 s, 5,725 MB | 5.1 s, 805 MB |
+
+Fifteen planted defects gave the same failing checks as the full read. What remains is
+the crypto ledger, still read in full (now once per run, not twice).
+
+The `[data]` line reports the collector log's size (`stage0 fresh (0.5 min, 99.7 MB)`)
+instead of a row count. The 'history' notes about rows older than a day no longer
+appear in the watchdog's detail; `py scripts\diagnostics.py run` still reads every row
+and prints them.
+
+Each read is one open + read + close, so the collector's daily rotation (rows past 30
+days moved to `data\archive\`) can replace the file between two reads.
+
+**On the host:** the `PolybotHealth` run should take a few seconds; nothing to do.
