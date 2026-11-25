@@ -459,3 +459,37 @@ def test_the_snapshot_and_report_stream_the_log_with_the_same_answer(tmp_path):
     assert s0.build_report(iter(rows)) == want                # any iterable, read once
     assert s0.build_report(s0.iter_rows(p)) == want
     assert want["joined"] == 51
+
+
+# ── owner decision E (B): no hourly trend snapshot from the collect loop ──────
+
+def test_the_collect_loop_no_longer_snapshots_but_the_commands_still_work(
+        tmp_path, monkeypatch, capsys):
+    """The hourly snapshot read the whole log every hour (1 GB at 97 MB) to serve a
+    verdict closed on 2026-08-27. The loop no longer writes it; `snapshot`, `trend`
+    and `report` still work on demand."""
+    p, hp = tmp_path / "s0.jsonl", tmp_path / "hist.jsonl"
+    monkeypatch.setattr(s0, "LOG", p)
+    monkeypatch.setattr(s0, "HISTORY", hp)
+    monkeypatch.setattr(s0, "run_cycle", lambda **kw: {"obs": 2, "settles": 0})
+    snaps = []
+    monkeypatch.setattr(s0, "write_snapshot", lambda *a, **k: snaps.append(1))
+    cycles = {"n": 0}
+
+    def sleep(seconds):
+        cycles["n"] += 1
+        if cycles["n"] >= 130:                       # over two hours of cycles
+            raise KeyboardInterrupt
+    monkeypatch.setattr(s0.time, "sleep", sleep)
+    with pytest.raises(KeyboardInterrupt):
+        s0.collect_loop()
+    assert cycles["n"] == 130 and snaps == []
+    monkeypatch.undo()
+    monkeypatch.setattr(s0, "LOG", p)
+    monkeypatch.setattr(s0, "HISTORY", hp)
+    collect(p, 0.55, 0, [("KXBTC15M-26NOV251215-15", "yes")])
+    for cmd, said in (("snapshot", "snapshot appended"), ("trend", "1 snapshots"),
+                      ("report", "stage0 report")):
+        monkeypatch.setattr(sys, "argv", ["stage0_collector.py", cmd])
+        assert s0.main() == 0
+        assert said in capsys.readouterr().out

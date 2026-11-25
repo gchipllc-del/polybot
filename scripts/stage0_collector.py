@@ -20,6 +20,8 @@ only). Network calls are injectable for the selftest.
   py scripts/stage0_collector.py collect          # long-running loop (ctrl-c stops)
   py scripts/stage0_collector.py once             # single cycle (cron/Task Scheduler)
   py scripts/stage0_collector.py report
+  py scripts/stage0_collector.py snapshot         # append one trend snapshot (on demand)
+  py scripts/stage0_collector.py trend
   py scripts/stage0_collector.py selftest
 
 `collect` and `once` are single-instance: while one is alive a second prints "not
@@ -50,7 +52,9 @@ SPOT_SYMBOL = {"KXBTC15M": "BTC-USD", "KXETH15M": "ETH-USD"}
 CYCLE_S = 60                                          # frozen
 HISTORY = Path(os.environ.get("STAGE0_HISTORY")
                or (ROOT / "data" / "stage0_history.jsonl"))
-SNAPSHOT_EVERY_CYCLES = 60                            # hourly trajectory snapshots
+# The collect loop no longer writes an hourly trend snapshot (owner decision E, approved
+# 2026-11-25): it read the whole log every hour to serve a verdict closed on 2026-08-27.
+# `snapshot` adds one on demand; `trend` and `report` work as before.
 # Frozen price buckets (cents, inclusive lower edge) for the report join:
 BUCKETS = [(1, 5), (5, 10), (10, 20), (20, 35), (35, 50),
            (50, 65), (65, 80), (80, 90), (90, 95), (95, 99)]
@@ -389,16 +393,11 @@ def write_snapshot(path: Path | None = None, history: Path | None = None) -> Non
 def collect_loop() -> int:
     print(f"stage0 collector - every {CYCLE_S}s, series {SERIES} -> {LOG}")
     print("ctrl-c to stop. Frozen protocol: no parameter changes mid-sample.")
-    cycles = 0
     while True:
         t0 = time.time()
         try:
             c = run_cycle()
             print(f"[{_now_iso()}] obs={c['obs']} new_settles={c['settles']}")
-            cycles += 1
-            if cycles % SNAPSHOT_EVERY_CYCLES == 0:
-                write_snapshot()
-                print(f"[{_now_iso()}] trajectory snapshot -> {HISTORY}")
         except KeyboardInterrupt:
             raise
         except Exception as e:  # noqa: BLE001
@@ -523,8 +522,8 @@ def classify_trajectory(points: list[tuple[int, float]]) -> str:
 def print_trend(history: Path | None = None, min_n: int = 20) -> None:
     hp = history or HISTORY
     if not hp.exists():
-        print(f"no trajectory history yet at {hp} - snapshots are written hourly by the")
-        print("collect loop (after this update; restart the collector task once).")
+        print(f"no trajectory history yet at {hp} - add a snapshot with")
+        print("`py scripts/stage0_collector.py snapshot` (the collect loop no longer does).")
         return
     snaps = []
     for line in hp.read_text(encoding="utf-8", errors="replace").splitlines():

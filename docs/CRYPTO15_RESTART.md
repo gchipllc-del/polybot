@@ -183,3 +183,9 @@ the old code would have written.
   window this changes the stamp, not which bet is taken; if a window ever lists several
   strikes, `fv_edge` picks the one taken. vol_replay's forward fv table mixes both until
   it splits on `fv_v`.
+- **No hourly trend snapshot** (crypto-trader#3 option B, owner decision E, approved
+  2026-11-25). The collect loop no longer appends to `data/stage0_history.jsonl` every
+  60 cycles; it re-read the whole log each hour to serve the verdict closed above.
+  `py scripts\stage0_collector.py snapshot` adds one on demand; `trend` and `report` work
+  as before. Collection itself is unchanged. On the host the history file simply stops
+  growing (healthcheck only counts its rows).
