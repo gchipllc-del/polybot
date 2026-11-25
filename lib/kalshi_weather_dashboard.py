@@ -1,4 +1,10 @@
 """
+RETIRED 2026-11-25 (owner decision E): scripts/run_dashboards.py no longer starts this page
+and the watchdog no longer expects port 5154. Every panel read files that only the macOS
+launchd jobs write, so on the Windows PC it showed 'No open paper trades' while the sleeve
+trader held hourly-temperature positions - those are on the command center (5155). Kept
+only so `main.py kalshi-weather-dashboard` still runs by hand.
+
 Kalshi weather sleeve dashboard — live view of the hourly-temperature
 paper pipeline. Flask app + single-page HTML at localhost:5154 (POLYBOT_WEATHER_DASH_PORT)
 (crypto sleeve owns 5053). Auto-refreshes every 20s.

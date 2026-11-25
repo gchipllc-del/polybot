@@ -60,7 +60,7 @@ TASK_LOCK = {                            # the lib.single_instance name each one
     "PolybotPaper": "paper_trader", "PolybotSleeves": "sleeve_paper"}
 RESTART_EVERY_MIN = 60.0                 # at most one automatic restart per task per hour
 QUERY_DONE = "polybot-task-query-done"   # echoed after the task list: PowerShell answered
-PORTS = [("crypto dashboard", 5153), ("weather dashboard", 5154), ("command center", 5155)]
+PORTS = [("crypto dashboard", 5153), ("command center", 5155)]   # 5154 weather: retired
 STAGE0_LOG = ROOT / "data" / "stage0_crypto.jsonl"
 PAPER_LOG = ROOT / "data" / "paper_crypto15.jsonl"
 HISTORY_LOG = ROOT / "data" / "stage0_history.jsonl"

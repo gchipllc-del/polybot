@@ -632,7 +632,7 @@ tr:last-child td { border-bottom: none; }
   <h1>Kalshi 15-min Trader</h1>
   <div class="nav">
     <a href="http://localhost:5153/" class="active">₿ Crypto 15-min</a>
-    <a href="http://localhost:5154/">🌡 Weather</a>
+    <a href="http://localhost:5155/">Command center</a>
   </div>
   <div class="sub" id="ts">loading…</div>
 

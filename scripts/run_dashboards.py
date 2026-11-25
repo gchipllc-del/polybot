@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""run_dashboards — start both Kalshi dashboards on ANY OS (Windows/macOS/Linux).
+"""run_dashboards — start the polybot dashboards on ANY OS (Windows/macOS/Linux).
 
 The launchd installer only works on macOS; this is the portable path. One command:
 
-    python scripts/run_dashboards.py            # start both, ctrl-c stops both
+    python scripts/run_dashboards.py            # start them all, ctrl-c stops them all
     python scripts/run_dashboards.py --check    # just verify python/deps/repo state
 
 Self-locating (derives the repo root from this file), installs missing Python deps
 from requirements.txt on first run, loads .env if present, then serves:
 
     crypto  (15-min sleeve)  ->  http://127.0.0.1:5153
-    weather (temp sleeve)    ->  http://127.0.0.1:5154
     command center           ->  http://127.0.0.1:5155   (every rule, one standard)
+
+The weather page (5154) is RETIRED (owner decision E, 2026-11-25): it read files only the
+macOS launchd jobs write, so on the Windows PC it said 'No open paper trades' while the
+sleeve trader held hourly-temperature positions. Those positions are on the command
+center. A weather dashboard still running from before the update is stopped by the
+startup sweep below (Windows), like any leftover.
 
 Notes for a fresh machine: the pages come up immediately, but panels are empty until
 the paper bots have produced data files, and portfolio panels need .env Kalshi keys
@@ -39,11 +44,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 # Ports live in the 51xx block to stay clear of the openclaw wheel-trader dashboards
 # (5000/5050/5051/8080). Override per machine without code edits:
-#   POLYBOT_CRYPTO_DASH_PORT / POLYBOT_WEATHER_DASH_PORT / POLYBOT_DASH_HOST
+#   POLYBOT_CRYPTO_DASH_PORT / POLYBOT_COMMAND_DASH_PORT / POLYBOT_DASH_HOST
 DASHBOARDS = [
     ("crypto", "kalshi-dashboard", int(os.environ.get("POLYBOT_CRYPTO_DASH_PORT", 5153))),
-    ("weather", "kalshi-weather-dashboard", int(os.environ.get("POLYBOT_WEATHER_DASH_PORT", 5154))),
     ("command", "command-center", int(os.environ.get("POLYBOT_COMMAND_DASH_PORT", 5155))),
+]
+# Retired pages: never started, but a copy left running by an earlier supervisor is
+# stopped by the startup sweep, like any leftover of ours.
+RETIRED_DASHBOARDS = [
+    ("weather", "kalshi-weather-dashboard", int(os.environ.get("POLYBOT_WEATHER_DASH_PORT", 5154))),
 ]
 DASH_HOST = os.environ.get("POLYBOT_DASH_HOST", "127.0.0.1")
 
@@ -159,7 +168,7 @@ def doctor() -> int:
     src = (ROOT / "scripts" / "run_dashboards.py").read_text(encoding="utf-8",
                                                              errors="replace")
     new_ports = "5153" in src
-    print(f"      ports in this file: {'5153/5154 (NEW)' if new_ports else '5053/5054 (OLD - you have not pulled)'}")
+    print(f"      ports in this file: {'5153/5155 (NEW)' if new_ports else '5053/5054 (OLD - you have not pulled)'}")
     behind = _run(["git", "status", "-sb"]).splitlines()[:1]
     if behind:
         print(f"      status : {behind[0]}")
@@ -191,7 +200,7 @@ def doctor() -> int:
 
     # 4. logs
     print("\n[4] dashboard logs (last lines)")
-    for name in ("crypto", "weather", "command"):
+    for name, _, _ in DASHBOARDS:
         print(f"    logs/dash_{name}.log:")
         print(_tail(ROOT / "logs" / f"dash_{name}.log"))
 
@@ -257,7 +266,7 @@ def doctor() -> int:
 #   * a startup sweep: leftovers from a supervisor that predates the job object are
 #     stopped before spawning - only processes whose command line is OUR dashboard.
 
-DASH_CMDS = tuple(cmd for _, cmd, _ in DASHBOARDS)
+DASH_CMDS = tuple(cmd for _, cmd, _ in DASHBOARDS + RETIRED_DASHBOARDS)
 
 
 def _kill_on_close_job():
@@ -369,7 +378,7 @@ def _stale_dashboards(ports, run=subprocess.run, windows: bool | None = None) ->
 
 
 def _sweep_stale(run=subprocess.run, windows: bool | None = None) -> int:
-    ports = {port for _, _, port in DASHBOARDS}
+    ports = {port for _, _, port in DASHBOARDS + RETIRED_DASHBOARDS}
     stale = _stale_dashboards(ports, run=run, windows=windows)
     for pid, cmd in stale:
         print(f"  stopping a leftover dashboard from an earlier run: pid {pid} ({cmd[-60:]})")
