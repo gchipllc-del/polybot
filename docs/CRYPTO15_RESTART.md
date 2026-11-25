@@ -171,3 +171,15 @@ the old code would have written.
   report` should list no open position more than an hour past its window; to see what
   the lookup returns for one market, `py scripts\paper_trader.py lookup <TICKER>`
   (confirms the historical endpoint's answer for an old ticker too).
+- **Fair value uses one-minute returns only — fv v2** (crypto-trader#7, owner decision
+  D, approved 2026-11-25; **changes what is recorded**). v1 took the return between
+  consecutive collector spots whatever their spacing, so the jump across a collector gap
+  counted as one bar: sigma read 2.5x the truth on the first cycle after a 3-hour gap
+  (3.8x after 12 hours; median of 40 seeds) and decayed over an hour, biasing every
+  `fv_edge` stamped meanwhile. v2 (`lib/fair_value.spot_points` +
+  `sigma_from_points`) keeps only returns spaced 30-180 s, the bounds the news agent
+  uses; it reads 0.95-1.03x the truth in the same runs. Entries now carry `"fv_v": 2`
+  next to `fv_edge`; older entries have no `fv_v` (= v1). With today's one market per
+  window this changes the stamp, not which bet is taken; if a window ever lists several
+  strikes, `fv_edge` picks the one taken. vol_replay's forward fv table mixes both until
+  it splits on `fv_v`.

@@ -877,3 +877,35 @@ def test_no_settled_sweep_until_a_position_nears_its_close(tmp_path):
     assert sweeps == []
     cycle(p, 0.55, 10, get=counting)                 # 12:10: within SWEEP_LEAD_S
     assert len(sweeps) == 2
+
+
+# ── fv v2: the fair-value stamp ignores collector gaps (owner decision D) ──────
+
+def test_entries_after_a_collector_gap_carry_the_one_minute_fair_value(tmp_path,
+                                                                       monkeypatch):
+    """After a 3-hour collector gap v1 read the jump as one bar and stamped fv_edge from
+    a sigma ~2.5x too high. v2 entries carry fv_v=2 and the edge from one-minute
+    returns only - the same edge as if the gap had never happened."""
+    import math
+    import random
+    from lib.fair_value import edge_for, sigma_from_points, spot_points
+    log = tmp_path / "stage0.jsonl"
+    rnd, t, x, rows = random.Random(3), T0 - timedelta(hours=9), 101000.0, []
+    for i in range(320):
+        if i == 300:
+            x *= math.exp(rnd.gauss(0, 0.0006 * math.sqrt(180)))
+            t += timedelta(hours=3)
+        x *= math.exp(rnd.gauss(0, 0.0006))
+        t += timedelta(seconds=60)
+        for s in ("KXBTC15M", "KXETH15M"):
+            rows.append(json.dumps({"t": "obs", "ts": t.isoformat(), "series": s,
+                                    "ticker": f"{s}-X", "spot": round(x, 2)}))
+    log.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    monkeypatch.setattr(s0, "LOG", log)
+    p = tmp_path / "paper.jsonl"
+    assert cycle(p, 0.55, 0)["opened"] == 2
+    entry = pt._load(p)[0]
+    sigma = sigma_from_points(spot_points(log, "KXBTC15M"))
+    want = edge_for(entry["side"], 0.55, 101100.0, 101000.0, sigma, entry["mins_left"])
+    assert entry["fv_v"] == 2 and entry["fv_edge"] == round(want, 4)
+    assert 0.0004 < sigma < 0.0008

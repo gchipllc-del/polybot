@@ -219,3 +219,69 @@ def test_spots_read_past_the_order_book_are_the_full_parses(tmp_path):
     p.write_text("\n".join(rows) + "\n", encoding="utf-8")
     got = spot_series(p, "KXBTC15M")
     assert got == [64000.0 + i for i in range(80)] + [1.5]
+
+
+# ── fv v2: only one-minute returns (owner decision D) ───────────────────────
+
+def _write_minutes(path: Path, n: int, vol: float, gap_after: int | None = None,
+                   gap_h: float = 3.0, seed: int = 11, series: str = "KXBTC15M"):
+    """Collector-shaped rows one minute apart; optionally a gap across which the price
+    moves one standard deviation of the gap's length (what a sleeping PC misses)."""
+    from datetime import datetime, timedelta, timezone
+    rnd = random.Random(seed)
+    t, spot, rows = datetime(2026, 11, 1, tzinfo=timezone.utc), 64000.0, []
+    for i in range(n):
+        if gap_after is not None and i == gap_after:
+            spot *= math.exp(vol * math.sqrt(gap_h * 60))   # a typical move over the gap
+            t += timedelta(hours=gap_h)
+        spot *= math.exp(rnd.gauss(0, vol))
+        t += timedelta(seconds=60)
+        for k in range(2):                    # two strikes share a cycle and its spot
+            rows.append({"t": "obs", "ts": t.isoformat(), "series": series,
+                         "ticker": f"T{i}-{k}", "spot": round(spot, 2)})
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+
+def test_fv_version_is_two():
+    import lib.fair_value as fvm
+    assert fvm.FV_VERSION == 2 and (fvm.RET_DT_LO_S, fvm.RET_DT_HI_S) == (30.0, 180.0)
+
+
+def test_spot_points_carry_their_time_and_dedupe_per_cycle(tmp_path):
+    from lib.fair_value import spot_points
+    p = tmp_path / "s.jsonl"
+    _write_minutes(p, 5, 0.0006)
+    pts = spot_points(p, "KXBTC15M")
+    assert len(pts) == 5 and [b - a for (a, _), (b, _) in zip(pts, pts[1:])] == [60.0] * 4
+    assert [s for _, s in pts] == spot_series(p, "KXBTC15M")
+    assert spot_points(tmp_path / "nope.jsonl", "KXBTC15M") == []
+
+
+def test_a_collector_gap_is_not_a_one_minute_return(tmp_path):
+    """v1 took the jump across a 3-hour gap as one bar: sigma read ~2.5x the truth on the
+    first cycle after the restart (median of 40 seeds) and fv_edge was biased for about
+    an hour. v2 drops that return and reads the same as with no gap at all."""
+    from lib.fair_value import spot_points, sigma_from_points
+    gap, flat = tmp_path / "gap.jsonl", tmp_path / "flat.jsonl"
+    _write_minutes(gap, 320, 0.0006, gap_after=317)       # 3 cycles after the restart
+    _write_minutes(flat, 320, 0.0006)
+    v1 = sigma_from_spots(spot_series(gap, "KXBTC15M"))
+    v2 = sigma_from_points(spot_points(gap, "KXBTC15M"))
+    assert v1 > 2 * v2, (v1, v2)                          # v1: the gap read as a bar
+    assert 0.0004 < v2 < 0.0008, v2                       # one-minute returns only
+    assert v2 == sigma_from_points([pt for pt in spot_points(gap, "KXBTC15M")])
+    # the returns kept are exactly the one-minute ones: one fewer than with no gap
+    pts = spot_points(gap, "KXBTC15M")
+    assert sum(30 <= b[0] - a[0] <= 180 for a, b in zip(pts, pts[1:])) == len(pts) - 2
+    assert sigma_from_points(spot_points(flat, "KXBTC15M")) is not None
+
+
+def test_v2_needs_thirty_one_minute_returns(tmp_path):
+    from lib.fair_value import spot_points, sigma_from_points
+    p = tmp_path / "s.jsonl"
+    _write_spots(p, 400, 0.0006)                 # one SECOND apart: no one-minute return
+    assert sigma_from_points(spot_points(p, "KXBTC15M")) is None
+    _write_minutes(p, _MIN_RETURNS, 0.0006)      # 30 points = 29 returns
+    assert sigma_from_points(spot_points(p, "KXBTC15M")) is None
+    _write_minutes(p, _MIN_RETURNS + 1, 0.0006)
+    assert sigma_from_points(spot_points(p, "KXBTC15M")) is not None

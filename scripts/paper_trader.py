@@ -45,7 +45,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from lib.jsonl_io import append_lines  # noqa: E402 - needs ROOT on sys.path
+from lib.fair_value import FV_VERSION  # noqa: E402 - needs ROOT on sys.path
+from lib.jsonl_io import append_lines  # noqa: E402
 from lib.single_instance import AlreadyRunning, hold  # noqa: E402
 
 LEDGER = Path(os.environ.get("PAPER_CRYPTO_LEDGER")
@@ -377,6 +378,7 @@ def evaluate_market(m: dict, mins_left: float, rules, bands, fee_fn,
             "fee": fee_fn(ask, CONTRACTS), "mins_left": round(mins_left, 2),
             "strike": m.get("strike"), "spot": m.get("spot"), "depth": depth,
             "fv_edge": (round(fv_edge, 4) if fv_edge is not None else None),
+            "fv_v": FV_VERSION,          # v2: returns spaced 30-180 s only (owner D)
             "v": rule.get("v", STRATEGY_VERSION),   # Hermes rules stamp their own v
         }
         if depth is not None and depth < CONTRACTS:
@@ -539,11 +541,11 @@ def _depth_fetcher(on_error=None):
 
 def _edge_fetcher(series: str, stage0_log: Path):
     """fn(side, ask, market) -> fair-value edge, or None when spot history is too thin.
-    Volatility is measured once per series per cycle, not per market."""
+    Volatility is measured once per series per cycle, not per market, from one-minute
+    returns only (fv v2: a jump across a collector gap is not a one-minute return)."""
     try:
-        from lib.fair_value import spot_series, sigma_from_spots, edge_for
-        spots = spot_series(stage0_log, series)
-        sigma = sigma_from_spots(spots)
+        from lib.fair_value import spot_points, sigma_from_points, edge_for
+        sigma = sigma_from_points(spot_points(stage0_log, series))
         if sigma is None:
             return None
 
