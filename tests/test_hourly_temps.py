@@ -208,3 +208,233 @@ def test_calibrate_and_run_conditional_end_to_end(tmp_path, monkeypatch):
     assert len(res[(30, 2.0)]["bets"]) == 3
     txt = ht.report_conditional(res)
     assert "60m" in txt and "30m" in txt
+
+
+# ── stations tops up its files; settlements pages to the end (research-tools#4) ──
+
+def _evs(s, first_settle, n):
+    return [{"event": f"{s}-H{i}", "series": s, "open_ts": first_settle + i * 3600 - 3600,
+             "settle_ts": first_settle + i * 3600, "value": 70.0, "strikes": []}
+            for i in range(n)]
+
+
+def _write_settle(tmp_path, s, evs):
+    (tmp_path / f"settle_{s}.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in evs) + "\n", encoding="utf-8")
+
+
+class FakeIem:
+    """The IEM 1-minute archive: one reading a minute up to `upto` (it lags real time),
+    minus the minutes in `holes`; value = base + minute index / 600 (or `override`)."""
+
+    def __init__(self, upto, holes=(), override=None):
+        self.upto, self.holes, self.override, self.calls = upto, set(holes), override or {}, []
+
+    def __call__(self, url, params):
+        st = params["station"]
+        f = "%Y-%m-%dT%H:%MZ"
+        a = datetime.strptime(params["sts"], f).replace(tzinfo=timezone.utc).timestamp()
+        b = datetime.strptime(params["ets"], f).replace(tzinfo=timezone.utc).timestamp()
+        self.calls.append((st, a, b))
+        rows = ["station,station_name,valid(UTC),tmpf"]
+        t = a - a % 60
+        while t < min(b, self.upto):
+            if t not in self.holes:
+                v = self.override.get(t, round(60 + (t - T0) / 36000.0, 2))
+                rows.append(f"{st},X,{datetime.fromtimestamp(t, tz=timezone.utc):%Y-%m-%d %H:%M},{v}")
+            t += 60
+        return "\n".join(rows) + "\n"
+
+
+def _stored(tmp_path, st):
+    return ht.parse_iem_csv((tmp_path / f"asos1min_{st}.csv").read_text(encoding="utf-8"))[st]
+
+
+def test_stations_tops_up_a_station_file_once_newer_events_have_settled(tmp_path,
+                                                                        monkeypatch, capsys):
+    """Before: a station file on disk was skipped however old it was - 0 downloads, no
+    line printed, exit 0 - and every event settled since had no 30-minute reading."""
+    s = "KXTEMPMIAH"
+    monkeypatch.setattr(ht, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(ht, "PROXY", {s: ["MIA", "OPF"]})
+    _write_settle(tmp_path, s, _evs(s, T0, 24))
+    day1 = T0 + 23 * 3600 + 7200
+    iem = FakeIem(upto=day1 - 19 * 3600)                # the archive lags 19 h
+    assert ht.cmd_stations([s], get_text=iem, now=lambda: day1) == 0
+    first = _stored(tmp_path, "MIA")
+    assert first[-1][0] < T0 + 23 * 3600 - 3600       # short at the newest end
+    out = capsys.readouterr().out
+    assert out.count("downloaded") == 2 and "[note] MIA" in out
+
+    # eight days on: 192 more events settled, the archive has caught up to 19 h ago
+    _write_settle(tmp_path, s, _evs(s, T0, 24 * 9))
+    day9 = T0 + (24 * 9 - 1) * 3600 + 7200
+    iem2 = FakeIem(upto=day9 - 19 * 3600)
+    assert ht.cmd_stations([s], get_text=iem2, now=lambda: day9) == 0
+    assert {c[0] for c in iem2.calls} == {"MIA", "OPF"}
+    got = _stored(tmp_path, "MIA")
+    assert got[0] == first[0] and got[-1][0] >= day9 - 19 * 3600 - 60
+    assert len({ts for ts, _ in got}) == len(got)              # no minute twice
+    # the top-up starts 2 days before the last stored minute, not at the span's start
+    assert min(c[1] for c in iem2.calls) >= first[-1][0] - 2 * 86400 - 60
+    lines = capsys.readouterr().out.splitlines()
+    assert sum("topped up" in x for x in lines) == 2
+
+
+def test_stations_refills_minutes_the_archive_filled_in_late(tmp_path, monkeypatch, capsys):
+    s = "KXTEMPMIAH"
+    monkeypatch.setattr(ht, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(ht, "PROXY", {s: ["MIA"]})
+    _write_settle(tmp_path, s, _evs(s, T0, 48))
+    now = T0 + 49 * 3600
+    late = {T0 + 40 * 3600 + k * 60 for k in range(30)}   # missing on the first pull
+    ht.cmd_stations([s], get_text=FakeIem(upto=T0 + 42 * 3600, holes=late), now=lambda: now)
+    assert not late & {ts for ts, _ in _stored(tmp_path, "MIA")}
+    fixed = {T0 + 39 * 3600: 99.0}                        # and one minute corrected
+    ht.cmd_stations([s], get_text=FakeIem(upto=now, override=fixed), now=lambda: now)
+    got = dict(_stored(tmp_path, "MIA"))
+    assert late <= set(got) and got[T0 + 39 * 3600] == 99.0
+
+
+def test_stations_fetches_the_start_a_file_is_missing_and_says_when_up_to_date(
+        tmp_path, monkeypatch, capsys):
+    s = "KXTEMPMIAH"
+    monkeypatch.setattr(ht, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(ht, "PROXY", {s: ["MIA"]})
+    _write_settle(tmp_path, s, _evs(s, T0 + 48 * 3600, 24))
+    now = T0 + 80 * 3600
+    ht.cmd_stations([s], get_text=FakeIem(upto=now), now=lambda: now)
+    # older settlements arrive (e.g. a run without --max): the file now starts too late
+    _write_settle(tmp_path, s, _evs(s, T0, 72))
+    iem = FakeIem(upto=now)
+    ht.cmd_stations([s], get_text=iem, now=lambda: now)
+    assert _stored(tmp_path, "MIA")[0][0] <= T0 - 3 * 3600 + 60
+    assert iem.calls[0][1] == T0 - 3 * 3600
+    capsys.readouterr()
+    iem3 = FakeIem(upto=now)
+    assert ht.cmd_stations([s], get_text=iem3, now=lambda: now) == 0
+    assert iem3.calls == [] and "MIA: up to date" in capsys.readouterr().out
+
+
+def test_stations_refresh_downloads_again_and_a_failed_write_keeps_the_old_file(
+        tmp_path, monkeypatch, capsys):
+    s = "KXTEMPMIAH"
+    monkeypatch.setattr(ht, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(ht, "PROXY", {s: ["MIA"]})
+    _write_settle(tmp_path, s, _evs(s, T0, 6))
+    now = T0 + 8 * 3600
+    ht.cmd_stations([s], get_text=FakeIem(upto=now), now=lambda: now)
+    iem = FakeIem(upto=now, override={T0: 12.5})
+    ht.cmd_stations([s], get_text=iem, refresh=True, now=lambda: now)
+    assert iem.calls[0][1] == T0 - 3 * 3600 and dict(_stored(tmp_path, "MIA"))[T0] == 12.5
+    before = (tmp_path / "asos1min_MIA.csv").read_bytes()
+
+    def refuse(src, dst):
+        raise PermissionError("in use")
+    monkeypatch.setattr(ht.os, "replace", refuse)
+    assert ht.cmd_stations([s], get_text=FakeIem(upto=now), refresh=True,
+                           now=lambda: now) == 1
+    assert (tmp_path / "asos1min_MIA.csv").read_bytes() == before
+    assert not list(tmp_path.glob("*.tmp"))
+    assert "could not write" in capsys.readouterr().out
+
+
+def _listing(n_markets):
+    """A settled-market listing of n_markets (10 per hourly event), newest first."""
+    def get(url, params):
+        start = int(params.get("cursor") or 0)
+        lim = int(params["limit"])
+        ms = []
+        for k in range(start, min(n_markets, start + lim)):
+            ev = n_markets // 10 - 1 - k // 10
+            ms.append(_market(f"S-{ev:06d}", T0 + ev * 3600, 60.99 + k % 10, 65.0))
+        nxt = start + lim
+        return {"markets": ms, "cursor": str(nxt) if nxt < n_markets else ""}
+    return get
+
+
+def test_settlements_pages_past_30000_markets(tmp_path, monkeypatch, capsys):
+    """Before: the listing stopped at 30,000 markets without a word, so from ~125 days
+    after a series listed every re-run dropped its oldest events."""
+    monkeypatch.setattr(ht, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(ht.time, "sleep", lambda s: None)
+    assert ht.cmd_settlements(["S"], get=_listing(35_000)) == 0
+    evs = ht.load_settlements("S")
+    assert len(evs) == 3_500 and evs[0]["settle_ts"] == T0
+    assert "[warn]" not in capsys.readouterr().out
+
+
+def test_settlements_says_loudly_when_an_explicit_cap_cut_the_history(tmp_path, monkeypatch,
+                                                                     capsys):
+    monkeypatch.setattr(ht, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(ht.time, "sleep", lambda s: None)
+    assert ht.cmd_settlements(["S"], get=_listing(5_000), max_markets=2_000) == 0
+    out = capsys.readouterr().out
+    first = ht.load_settlements("S")[0]["settle_ts"]
+    assert "[warn] S: STOPPED at the --max cap of 2000" in out
+    assert f"{datetime.fromtimestamp(first, tz=timezone.utc):%Y-%m-%d}" in out.split("[warn]")[1]
+    ht.cmd_settlements(["S"], get=_listing(2_000), max_markets=2_000)
+    assert "[warn]" not in capsys.readouterr().out       # the cap took everything
+
+
+def test_minute_parse_matches_strptime():
+    cases = ["2026-11-16 02:53", " 2026-11-16 02:53 ", "2026-12-31 23:59", "2024-02-29 00:00",
+             "2026-11-16 24:00", "2026-11-16 23:60", "2026-02-30 01:00", "2026-11-16 2:53",
+             "2026-1-16 02:53", "2026-11-16T02:53", "garbage", "", "2026-11-16 ٠٢:53"]
+    for t in cases:
+        try:
+            want = datetime.strptime(t.strip(), "%Y-%m-%d %H:%M").replace(
+                tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            want = ValueError
+        try:
+            got = ht._minute_ts(t)
+        except ValueError:
+            got = ValueError
+        assert got == want, t
+    for k in range(0, 3 * 86400, 47 * 60):
+        t = f"{datetime.fromtimestamp(T0 + k, tz=timezone.utc):%Y-%m-%d %H:%M}"
+        assert ht._minute_ts(t) == T0 + k - (T0 + k) % 60
+
+
+def test_report_parses_each_station_file_once(tmp_path, monkeypatch, capsys):
+    """Before: load_1min ran three times per series (calibration, base rate, conditional)
+    - most of the report's run time, and it grows with every day of history."""
+    s = "KXTEMPMIAH"
+    monkeypatch.setattr(ht, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(ht, "PROXY", {s: ["MIA"]})
+    evs = _evs(s, T0, 6)
+    for e in evs:
+        e["strikes"] = [{"ticker": f"{e['event']}-T66.99", "strike": 66.99, "result": "yes"}]
+    _write_settle(tmp_path, s, evs)
+    ht.cmd_stations([s], get_text=FakeIem(upto=T0 + 8 * 3600), now=lambda: T0 + 8 * 3600)
+    (tmp_path / "final").mkdir()
+    (tmp_path / "final" / f"{s}.jsonl").write_text(
+        "\n".join(json.dumps({"t": "candle", "ticker": e["strikes"][0]["ticker"],
+                              "end_period_ts": e["settle_ts"] - 1800,
+                              "yes_bid": {"close_dollars": "0.97"},
+                              "yes_ask": {"close_dollars": "0.98"}}) for e in evs) + "\n",
+        encoding="utf-8")
+    real, calls = ht.load_1min, []
+    monkeypatch.setattr(ht, "load_1min", lambda st: calls.append(st) or real(st))
+    capsys.readouterr()
+    assert ht.cmd_report([s], tmp_path / "final") == 0
+    assert calls == [["MIA"]]
+    assert "proxy" in capsys.readouterr().out
+
+
+def test_stations_skips_a_station_iem_has_no_data_for_unless_refreshed(tmp_path, monkeypatch,
+                                                                      capsys):
+    s = "KXTEMPCHIHS"
+    monkeypatch.setattr(ht, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(ht, "PROXY", {s: ["DPA"]})
+    _write_settle(tmp_path, s, _evs(s, T0, 6))
+    now = T0 + 8 * 3600
+    empty = FakeIem(upto=0)
+    ht.cmd_stations([s], get_text=empty, now=lambda: now)
+    assert (tmp_path / "asos1min_DPA.csv").read_text() == "station,valid,tmpf\n"
+    again = FakeIem(upto=0)
+    assert ht.cmd_stations([s], get_text=again, now=lambda: now) == 0
+    assert again.calls == [] and "DPA: no readings on file" in capsys.readouterr().out
+    ht.cmd_stations([s], get_text=again, refresh=True, now=lambda: now)
+    assert again.calls

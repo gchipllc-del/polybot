@@ -310,4 +310,28 @@ py scripts\hourly_temps.py report                            # calibration, flip
 py scripts\hourly_temps.py selftest
 ```
 
+Re-running these later (changed 2026-11-25, research tools only - no paper trade or rule
+is affected):
+- `settlements` pages until Kalshi's cursor ends. It used to stop at 30,000 markets
+  without a word, which an hourly series passes about 125 days after it lists (mid-January
+  2027 for these four), after which every run dropped the oldest days. `--max N` still
+  caps a quick look, and then prints a `[warn] ... STOPPED at the --max cap` line naming
+  the first date it kept.
+- `stations` tops up a station file instead of skipping it: it fetches what the file is
+  missing at either end of the settlements' span, re-fetching the last 2 days it holds so
+  minutes the IEM archive filled in late are picked up, and prints one line per station
+  (`downloaded`, `topped up` or `up to date`, plus a `[note]` while the archive still ends
+  before the newest settlement). Before, a re-run made no download and printed nothing,
+  so the 30-minute rows silently stopped growing at the first download. `stations
+  --refresh` downloads every station whole again (the only way to refill a gap the
+  archive filled long after the fact - e.g. the 57 'no reading' events above).
+- `report` reads each series' station files once instead of three times: about 65 s ->
+  13 s on today's history (2.8M one-minute rows), 106 s -> 18 s at mid-January size;
+  the report text is identical.
+
+A re-run therefore gives more complete numbers than the tables above (fewer 'no reading'
+events, more 30-minute bets). That is expected; the tables are the Nov 16 record.
+On the host, after pulling: run `stations` once and check it prints a line per station
+and `topped up` the files from Nov 16.
+
 If `sleeve_scan.py backfill` stops on `429 Too Many Requests`, re-run it (resumable).
