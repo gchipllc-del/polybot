@@ -50,3 +50,17 @@ HTTP 200, and the watchdog said `/api/all healthy`. It now reads the body's
   judged - the watchdog's own lone request always gets an old snapshot.
 
 **On the host:** restart PolybotDashboards after the pull so the page sends the keys.
+
+### `[sleeves]` judges failing fill checks (sleeve trader VERSION 3)
+
+With owner decision A the sleeve fill gate skips a candidate whose order-book lookup
+fails (it used to book it unchecked). Lookups that keep failing would leave the trader
+cycling with a clean heartbeat and entering nothing, so the watchdog reads two new
+heartbeat keys:
+
+- `depth_error_streak` >= 5 (every needed fill check failed for five cycles running):
+  FAIL - "the sleeve trader is entering NOTHING".
+- `depth_errors` > 0 at two runs in a row: WARN - entries are being lost.
+- keys absent (a trader not restarted since the pull): unknown, as before.
+
+**On the host:** restart PolybotSleeves after the pull so the heartbeat carries them.

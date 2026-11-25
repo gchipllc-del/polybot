@@ -1532,3 +1532,37 @@ def test_the_rebuild_keys_are_read_from_the_real_dashboard_body(results, world, 
                                      "error": "the snapshot rebuild raised OSError: x"})
     said = _api(world, monkeypatch, results, kd._all_payload(wait_s=0))
     assert [st for st, _ in said] == [hc.WARN] and "rebuild is failing" in said[0][1]
+
+
+# ── [sleeves]: fill checks that keep failing (sleeve trader VERSION 3) ─────────
+
+def test_fill_checks_failing_every_cycle_is_a_failure(results, world):
+    """Owner decision A: the sleeve fill gate now SKIPS a candidate whose order-book
+    lookup failed. Lookups that fail every cycle therefore leave the trader cycling with
+    a clean heartbeat and entering nothing - the trader counts it, the watchdog FAILs at
+    a streak of five cycles."""
+    v3 = dict(NEW_SLEEVE_HEARTBEAT, version=3, depth_errors=0, depth_error_streak=0)
+    assert _sleeves(world, results, v3) == [
+        (hc.OK, "2 rules on 11 sleeves, 15 open (cycle 1 min ago)")]
+    said = _sleeves(world, results, dict(v3, depth_errors=4, depth_error_streak=4))
+    assert hc.FAIL not in [st for st, _ in said]
+    said = _sleeves(world, results, dict(v3, depth_errors=6, depth_error_streak=5))
+    assert [st for st, _ in said] == [hc.FAIL], said
+    assert "every fill check has failed for 5 cycles in a row (6 candidate(s) skipped" \
+        in said[0][1] and "entering NOTHING" in said[0][1]
+
+
+def test_failed_fill_checks_warn_when_seen_on_two_runs(results, world):
+    """Some checks failing (others succeeding) is lost entries, not an outage: a WARN once
+    it is seen at two runs in a row - one bad cycle in seven must not flap the log."""
+    some = dict(NEW_SLEEVE_HEARTBEAT, version=3, depth_errors=2, depth_error_streak=0)
+    hc._begin_run()
+    assert [st for st, _ in _sleeves(world, results, some)] == [hc.OK]
+    world.next_run(15)
+    said = _sleeves(world, results, some)
+    assert [st for st, _ in said] == [hc.WARN, hc.OK], said
+    assert said[0][1].startswith("fill checks are failing: 2 candidate(s) skipped")
+    world.next_run(15)
+    assert [st for st, _ in _sleeves(world, results, dict(some, depth_errors=0))] == [hc.OK]
+    world.next_run(15)
+    assert [st for st, _ in _sleeves(world, results, some)] == [hc.OK]   # count restarted

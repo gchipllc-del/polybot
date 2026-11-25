@@ -83,6 +83,11 @@ SLEEVE_CYCLE_MIN = 2.0
 PAPER_OVERDUE_MIN = 60.0
 SLEEVE_OVERDUE_H = 24.0
 STREAK_FAIL = 3          # consecutive bad cycles, counted by the trader, before a FAIL
+# Sleeve fill gate (trader VERSION 3): a candidate whose order-book lookup fails is now
+# SKIPPED, not booked unchecked. So a lookup that keeps failing means the trader is
+# silently entering nothing. The trader counts depth_errors (this cycle) and
+# depth_error_streak (cycles in a row where checks were needed and none succeeded).
+DEPTH_STREAK_FAIL = 5
 # The quiet-rule check (see _quiet_rules): a rule with enough recent entries to have a
 # rhythm has opened nothing for longer than that rhythm allows.
 QUIET_WINDOW_DAYS = 7.0
@@ -1466,11 +1471,24 @@ def check_sleeve_paper() -> None:
         record(WARN, "sleeves", "no sleeve rules yet - run: py scripts\\sleeve_scan.py "
                                 "discover, then py scripts\\sleeve_paper.py register-probes")
         return
+    dstreak = _n(s, "depth_error_streak")
+    blind = dstreak is not None and dstreak >= DEPTH_STREAK_FAIL
+    if dstreak:                 # entering nothing: not the rules' own rhythm (_quiet_rules)
+        _sleeve_idle_for(dstreak * SLEEVE_CYCLE_MIN)
+    if blind:
+        skipped = _n(s, "depth_errors")
+        last = f" ({skipped:.0f} candidate(s) skipped in the last)" if skipped else ""
+        record(FAIL, "sleeves", f"every fill check has failed for {dstreak:.0f} cycles in a "
+                                f"row{last} - the fill gate skips a candidate it cannot "
+                                f"check, so the sleeve trader is entering NOTHING; the "
+                                f"order-book lookup is failing (signing? see [auth])")
     ledger_warnings, ledger_notes = _sleeve_ledger_warnings(s)
-    for warning in _sleeve_cycle_warnings(s) + ledger_warnings:
+    for warning in _sleeve_cycle_warnings(s, blind) + ledger_warnings:
         record(WARN, "sleeves", warning)
     for note in ledger_notes:
         record(OK, "sleeves", note)
+    if blind:
+        return
     ug = f", {s['ungated']} ungated" if s.get("ungated") else ""
     record(OK, "sleeves", f"{rules} rules on {s.get('series', '?')} sleeves, "
                           f"{s.get('open_now', 0)} open{ug} (cycle {age:.0f} min ago)")
@@ -1617,11 +1635,17 @@ def _sleeve_ledger_findings(rows: list[dict], rules, hb: dict) -> tuple[list[str
     return out, notes
 
 
-def _sleeve_cycle_warnings(s: dict) -> list[str]:
+def _sleeve_cycle_warnings(s: dict, blind: bool = False) -> list[str]:
     """What the last sleeve cycle says went wrong short of a failure. Per-cycle counters
-    (failed polls, skipped markets, failed list calls) must be seen on two runs in a
-    row; a streak the trader counted itself, and a full cap, are states already."""
+    (failed polls, skipped markets, failed list calls, failed fill checks) must be seen
+    on two runs in a row; a streak the trader counted itself, and a full cap, are states
+    already. `blind`: the fill-check streak is already a FAIL - not said twice."""
     out = []
+    depth = _n(s, "depth_errors")
+    if _confirmed("sleeves.depth_errors", bool(depth)) and not blind:
+        out.append(f"fill checks are failing: {depth:.0f} candidate(s) skipped in the last "
+                   f"cycle because their order-book lookup failed, and already at the "
+                   f"previous check - those entries are lost (see [auth])")
     errors, series = _n(s, "errors"), s.get("series", "?")
     streaks = s.get("series_fail_streak")
     stuck = sorted((k for k, v in streaks.items()
