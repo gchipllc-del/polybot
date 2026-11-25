@@ -195,6 +195,118 @@ def open_positions(rows: list[dict]) -> dict:
     return opened
 
 
+# ── the ledger, read once per process ───────────────────────────────────────
+
+class _LedgerView:
+    """What a cycle needs from the ledger: the open positions, the (ticker, rule) keys
+    ever closed, and the positions already taken per (window, rule). The same answers
+    open_positions() and the old per-cycle scans gave over the whole file."""
+    __slots__ = ("live", "closed", "per_window")
+
+    def __init__(self, live: dict, closed: set, per_window: dict):
+        self.live, self.closed, self.per_window = live, closed, per_window
+
+    def fold(self, d) -> None:
+        """One ledger row, in file order. A key closed at ANY point is never open again
+        (open_positions pops every closed key, whatever the order of the rows)."""
+        if not isinstance(d, dict) or "ticker" not in d or "rule" not in d:
+            return
+        t = d.get("t")
+        if t not in ("open", "close"):
+            return
+        key = (d["ticker"], d["rule"])
+        if key not in self.live and key not in self.closed:
+            w = (_window_of(key[0]), key[1])
+            self.per_window[w] = self.per_window.get(w, 0) + 1
+        if t == "open":
+            if key not in self.closed:
+                self.live[key] = d          # a later open of the same key wins, in place
+        else:
+            self.closed.add(key)
+            self.live.pop(key, None)
+
+    def copy(self) -> "_LedgerView":
+        return _LedgerView(dict(self.live), set(self.closed), dict(self.per_window))
+
+
+class _LedgerState:
+    """The ledger read ONCE per process and then only what was appended since.
+
+    Each cycle used to parse the whole file twice and walk it three more times - 1.2 s
+    and 0.3 GB a minute at 73,600 rows, growing with every bet, all of it between the
+    clock reading and the first quote request. This keeps exactly what those scans
+    produced and folds in only the new rows.
+
+    This state is what stops a market being entered twice, so it is rebuilt from the
+    top whenever the file is not simply longer than last time: shrunk, replaced, or
+    rewritten in place (the bytes just before where we stopped reading are checked
+    every cycle - a hand repair moves them). Only complete lines are folded; a last
+    line without its newline (a torn write) is still read, as the old full parse read
+    it, but only into this cycle's copy, never into the kept state."""
+
+    MARK = 256
+
+    def __init__(self, path: Path):
+        from lib.jsonl_io import Follower
+        self.path = Path(path)
+        self._f = Follower(self.path)
+        self._mark = b""
+        self.view = _LedgerView({}, set(), {})
+
+    def _read_at(self, start: int, n: int) -> bytes | None:
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(start)
+                return f.read(n)
+        except OSError:
+            return None
+
+    def refresh(self) -> _LedgerView:
+        off = self._f.offset
+        if off and self._mark and self._read_at(off - len(self._mark),
+                                                len(self._mark)) != self._mark:
+            self._f.rewind()                   # rewritten in place: start again
+        restarted, lines = self._f.poll()
+        if restarted:
+            self.view = _LedgerView({}, set(), {})
+        for line in lines:
+            try:
+                self.view.fold(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+        off = self._f.offset
+        self._mark = (self._read_at(max(0, off - self.MARK), min(off, self.MARK)) or b""
+                      if off else b"")
+        # a torn last line: the old full parse read it if it happened to be whole JSON
+        try:
+            size = os.path.getsize(self.path)
+        except OSError:
+            size = off
+        if size > off:
+            tail = self._read_at(off, min(size - off, 1 << 20)) or b""
+            try:
+                d = json.loads(tail.decode("utf-8", "replace"))
+            except json.JSONDecodeError:
+                d = None
+            if isinstance(d, dict):
+                view = self.view.copy()
+                view.fold(d)
+                return view
+        return self.view
+
+
+_LEDGERS: dict[str, _LedgerState] = {}
+
+
+def _ledger(path: Path) -> _LedgerView:
+    """This process's view of the ledger at `path`, brought up to date."""
+    key = os.path.abspath(str(path))
+    st = _LEDGERS.get(key)
+    if st is None:
+        st = _LEDGERS[key] = _LedgerState(Path(path))
+    return st.refresh()
+
+
 def evaluate_market(m: dict, mins_left: float, rules, bands, fee_fn,
                     depth_fn=None, edge_fn=None) -> list[dict]:
     """Which frozen rules fire on this market right now? Returns candidate entries.
@@ -275,8 +387,13 @@ def overdue_positions(live: dict, now: datetime) -> dict:
 
 def settle_positions(rows: list[dict], results: dict) -> list[dict]:
     """Close any open position whose market has a settlement result."""
+    return _settle_open(open_positions(rows), results)
+
+
+def _settle_open(live: dict, results: dict) -> list[dict]:
+    """settle_positions over an already-built (ticker, rule) -> open row map."""
     closes = []
-    for (ticker, rule), pos in open_positions(rows).items():
+    for (ticker, rule), pos in live.items():
         res = results.get(ticker)
         if res is None:
             continue
@@ -387,16 +504,19 @@ def run_cycle(get=None, now=None, path: Path | None = None, depth_fn=None,
         depth_fn = _depth_fetcher(on_error=errs.append)
     regime = (regime_fn or _regime_now)()
 
-    rows = _load(p)
-    live = open_positions(rows)
-    seen_closed = {(r["ticker"], r["rule"]) for r in rows if r.get("t") == "close"}
+    # The ledger as it stands: read once per process, then only what was appended
+    # (_LedgerState). Same open positions, closed keys and per-window counts as a full
+    # parse; they are only read here, and this cycle's own additions are kept apart.
+    book = _ledger(p)
+    live, seen_closed = book.live, book.closed
     new_rows, opened, skipped, ungated = [], 0, {}, 0
     added: set = set()
     # Windows already carrying a position for a rule — counted from the ledger so the
     # per-window cap survives restarts and spans cycles, not just this pass.
-    per_window: dict[tuple, int] = {}
-    for (tk, rule) in list(live) + list(seen_closed):
-        per_window[(_window_of(tk), rule)] = per_window.get((_window_of(tk), rule), 0) + 1
+    per_window: dict[tuple, int] = {}          # this cycle's entries, on top of the book
+
+    def taken(w):
+        return book.per_window.get(w, 0) + per_window.get(w, 0)
 
     # PASS 1: gather every candidate. Nothing is committed here, because choosing the
     # best strike in a window requires seeing all of that window's strikes first.
@@ -437,7 +557,7 @@ def run_cycle(get=None, now=None, path: Path | None = None, depth_fn=None,
 
     for (window, rule), group in grouped.items():
         group.sort(key=rank_key)
-        room = MAX_PER_WINDOW - per_window.get((window, rule), 0)
+        room = MAX_PER_WINDOW - taken((window, rule))
         for entry in group:
             key = (entry["ticker"], entry["rule"])
             # `live` is the ledger at cycle start; `added` catches the same
@@ -470,6 +590,9 @@ def run_cycle(get=None, now=None, path: Path | None = None, depth_fn=None,
                 ungated += 1
 
     # settle
+    holding = dict(live)                         # = open_positions(ledger + new rows)
+    for e in new_rows:
+        holding[(e["ticker"], e["rule"])] = e
     results = {}
     for series in s0.SERIES:
         try:
@@ -478,10 +601,10 @@ def run_cycle(get=None, now=None, path: Path | None = None, depth_fn=None,
                     results[m.get("ticker")] = m["result"]
         except Exception as e:  # noqa: BLE001
             print(f"[warn] settle sweep failed {series}: {e}")
-    closes = settle_positions(rows + new_rows, results)
+    closes = _settle_open(holding, results)
     new_rows.extend(closes)
     _append(new_rows, p)
-    still_open = open_positions(_load(p))        # the ledger as it now stands on disk
+    still_open = _ledger(p).live                 # the ledger as it now stands on disk
     summary = {"opened": opened, "closed": len(closes), "skipped": skipped,
                "ungated": ungated, "regime": regime["regime"],
                "open_now": len(still_open),

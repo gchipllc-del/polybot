@@ -152,3 +152,70 @@ def test_edge_ranking_picks_the_cheapest_contract():
     best = max(edges, key=lambda kv: kv[1])
     assert best[0] == 63000
     assert edges == sorted(edges, key=lambda kv: -kv[1])   # monotone ranking
+
+
+def _old_tail(path, n):
+    """The block-prepending loop _tail replaced, for the equivalence check."""
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        pos, data, lines = f.tell(), b"", 0
+        while pos > 0 and lines <= n:
+            step = min(8192, pos)
+            pos -= step
+            f.seek(pos)
+            data = f.read(step) + data
+            lines = data.count(b"\n")
+        return data.decode("utf-8", "replace").splitlines()[-n:]
+
+
+def test_tail_is_one_sized_read_with_the_same_lines(tmp_path, monkeypatch):
+    """The old loop prepended 8 KB blocks and recounted newlines over the whole buffer
+    each time: quadratic, 0.12 s for the trader's 4,000-line read of the collector log."""
+    import lib.fair_value as fvm
+    p = tmp_path / "t.jsonl"
+    p.write_bytes(b"".join(b'{"x":%d,"pad":"%s"}\n' % (i, b"z" * (i % 700))
+                          for i in range(6000)) + b"torn")
+    reads = []
+    real_open = open
+
+    def counting_open(*a, **k):
+        f = real_open(*a, **k)
+        real_read = f.read
+
+        def read(*ra):
+            reads.append(1)
+            return real_read(*ra)
+        f.read = read
+        return f
+    monkeypatch.setattr(fvm, "open", counting_open, raising=False)
+    got = _tail(p, 4000)
+    assert len(reads) <= 2, len(reads)
+    monkeypatch.undo()
+    assert got == _old_tail(p, 4000)
+    for n in (1, 5, 5999, 6000, 6001, 9000):
+        assert _tail(p, n) == _old_tail(p, n), n
+    small = tmp_path / "s.txt"
+    for body in (b"", b"a", b"a\n", b"a\nb", b"\n\n\n"):
+        small.write_bytes(body)
+        assert _tail(small, 2) == _old_tail(small, 2), body
+
+
+def test_spots_read_past_the_order_book_are_the_full_parses(tmp_path):
+    """The book is cut off before parsing; the spots must be exactly what a full parse
+    gives, including rows written with spaces, rows whose book is not last, and rows
+    that are not observations."""
+    p = tmp_path / "s.jsonl"
+    rows = []
+    for i in range(80):
+        r = {"t": "obs", "ts": f"2026-08-11T12:{i // 60:02d}:{i % 60:02d}Z",
+             "series": "KXBTC15M", "ticker": f"T{i}", "spot": 64000.0 + i}
+        if i % 3 == 0:
+            r["book"] = {"orderbook_fp": {"yes_dollars": [["0.5", "3"]]}}
+        rows.append(json.dumps(r, separators=(",", ":")) if i % 2 else json.dumps(r))
+    odd = {"book": {"x": 1}, "t": "obs", "ts": "2026-08-11T13:00:00Z",
+           "series": "KXBTC15M", "spot": 1.5}               # book first: cut is useless
+    rows += [json.dumps(odd), '{"t":"settle","ticker":"T1","series":"KXBTC15M"}',
+             '{"t":"obs","series":"KXBTC15M","book":', "not json KXBTC15M obs"]
+    p.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    got = spot_series(p, "KXBTC15M")
+    assert got == [64000.0 + i for i in range(80)] + [1.5]

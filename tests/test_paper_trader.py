@@ -556,3 +556,111 @@ def test_counting_a_failed_request_never_replaces_its_error(tmp_path, monkeypatc
     c = cycle(tmp_path / "paper.jsonl", 0.55, get=sweep_down)
     assert seen == ["ConnectionError", "ConnectionError"]
     assert c["opened"] == 2 and c["errors"] == 2 and c["last_error"] == "request failed"
+
+
+# ── the ledger is read once per process, then only what was appended ─────────
+
+class CountingJson:
+    """Stands in for the json module inside paper_trader: counts rows decoded."""
+    def __init__(self):
+        self.loads_calls = 0
+
+    def loads(self, s, *a, **k):
+        self.loads_calls += 1
+        return json.loads(s, *a, **k)
+
+    def __getattr__(self, name):
+        return getattr(json, name)
+
+
+def history(n_windows):
+    """n_windows settled CONTROL bets on BTC, as the trader writes them."""
+    rows = []
+    for i in range(n_windows):
+        o = {"t": "open", "ts": (T0 - timedelta(days=30, minutes=-15 * i)).isoformat(),
+             "ticker": f"KXBTC15M-OLD{i}-15", "series": "KXBTC15M",
+             "rule": "CONTROL_midprice", "band": ">10min", "side": "yes", "price": 0.55,
+             "contracts": 1, "fee": 0.02, "mins_left": 12.0, "v": 4}
+        rows += [o, {"t": "close", "ts": o["ts"], "ticker": o["ticker"], "rule": o["rule"],
+                     "side": "yes", "price": 0.55, "result": "no", "won": False,
+                     "pnl": -0.57}]
+    return rows
+
+
+def test_a_cycle_decodes_only_the_rows_appended_since_the_last_one(tmp_path, monkeypatch):
+    """Each cycle used to parse the whole ledger twice (1.2 s and 0.3 GB a minute at
+    73,600 rows, all of it between the clock reading and the first quote). Now the first
+    cycle of a process reads it once and later cycles only the new rows."""
+    p = tmp_path / "paper.jsonl"
+    pt._append(history(2000), p)                     # 4,000 rows
+    counting = CountingJson()
+    monkeypatch.setattr(pt, "json", counting)
+    assert cycle(p, 0.55, 0)["opened"] == 2
+    first = counting.loads_calls
+    assert 4000 <= first < 4100                      # once, not twice
+    counting.loads_calls = 0
+    c = cycle(p, 0.55, 1)
+    assert (c["opened"], c["open_now"]) == (0, 2)
+    assert counting.loads_calls < 20                 # the 2 new rows, not 8,000
+
+
+def same_as_full_parse(p):
+    """The process's view of the ledger against a full parse of it, as the old code did."""
+    rows = pt._load(p)
+    view = pt._ledger(p)
+    live = pt.open_positions(rows)
+    closed = {(r["ticker"], r["rule"]) for r in rows if r.get("t") == "close"}
+    per_window: dict = {}
+    for (tk, rule) in list(live) + list(closed):
+        per_window[(pt._window_of(tk), rule)] = per_window.get(
+            (pt._window_of(tk), rule), 0) + 1
+    assert list(view.live.items()) == list(live.items())     # same rows, same order
+    assert view.closed == closed and view.per_window == per_window
+    return view
+
+
+def test_the_kept_ledger_view_always_equals_a_full_parse(tmp_path):
+    """What stops a market being entered twice must never drift from the file: other
+    writers' appends, a hand repair in place, a shrink, a replaced file, closes before
+    opens, a re-open of a closed key, and a whole last row that lost only its newline."""
+    p = tmp_path / "paper.jsonl"
+    rows = history(30)
+    pt._append(rows, p)
+    same_as_full_parse(p)
+    o = dict(rows[0], ticker="KXETH15M-NEW-15", series="KXETH15M")
+    pt._append([o, dict(o, price=0.6)], p)           # a second open of one key: last wins
+    pt._append([{"t": "close", "ticker": "X-1", "rule": "R"},
+                {"t": "open", "ticker": "X-1", "rule": "R", "ts": "t"},   # after its close
+                {"t": "open", "ticker": rows[0]["ticker"], "rule": rows[0]["rule"]}], p)
+    v = same_as_full_parse(p)
+    assert ("KXETH15M-NEW-15", "CONTROL_midprice") in v.live
+    assert ("X-1", "R") not in v.live
+    # a hand repair in place that makes the file LONGER: the old offset is meaningless
+    text = p.read_text(encoding="utf-8").replace('"price":0.6', '"price":0.6000001', 1)
+    with open(p, "r+", encoding="utf-8") as f:
+        f.write(text)
+    assert same_as_full_parse(p).live[("KXETH15M-NEW-15", "CONTROL_midprice")][
+        "price"] == 0.6000001
+    # shrink: the last close is cut off, so that position is open again
+    lines = p.read_bytes().splitlines(keepends=True)
+    p.write_bytes(b"".join(lines[:-6]))
+    same_as_full_parse(p)
+    # replaced by another file
+    tmp = tmp_path / "other.jsonl"
+    pt._append(history(3), tmp)
+    os.replace(tmp, p)
+    assert len(same_as_full_parse(p).closed) == 3
+    # a last row whose newline was lost is whole JSON: the full parse read it
+    with open(p, "ab") as f:
+        f.write(json.dumps(dict(o, ticker="KXBTC15M-LAST-15")).encode())
+    assert ("KXBTC15M-LAST-15", "CONTROL_midprice") in same_as_full_parse(p).live
+    pt._append([{"t": "close", "ticker": "KXBTC15M-LAST-15", "rule": "CONTROL_midprice"}], p)
+    assert ("KXBTC15M-LAST-15", "CONTROL_midprice") not in same_as_full_parse(p).live
+
+
+def test_a_market_whose_row_lost_only_its_newline_is_not_entered_again(tmp_path):
+    p = tmp_path / "paper.jsonl"
+    assert cycle(p, 0.55, 0)["opened"] == 2
+    p.write_bytes(p.read_bytes().rstrip(b"\n"))      # the cut fell exactly on the newline
+    assert cycle(p, 0.55, 1)["opened"] == 0
+    assert len(opens(p)) == 2 and cycle(p, 0.55, 2)["opened"] == 0

@@ -119,3 +119,17 @@ forecast-vs-price and cancels out when averaged over all days. See
 `docs/WEATHER_CONDITIONAL.md` and `scripts/forecast_replay.py` for the test that does ask
 the right question. The lesson generalises: before reading a venue's 0 HELD as a verdict,
 check that the edge you believe in is one this screen can see.
+
+## Running the control cheaply (2026-11-25 audit fixes, wave 2)
+
+What changed in how the paper trader and the collector run, newest last. Unless a line
+says "changes what is recorded", the ledger and the collector log are byte-for-byte what
+the old code would have written.
+
+- **Trader reads its ledger once per process** (crypto-trader#4). The open positions,
+  closed keys and per-window counts are kept in memory and only appended rows are read
+  each cycle; the state is rebuilt from the top if the file shrinks, is replaced or is
+  edited in place. The collector-log tail for fair value is one sized read with the
+  order book cut off before parsing. Measured on a 73,600-row ledger and a 97 MB log:
+  1.21 s and 342 MB per cycle before, 0.03 s and 45 MB after (first cycle 0.38 s); at
+  368,000 rows 5.0 s and 1.5 GB before, 0.03 s and 123 MB after.
