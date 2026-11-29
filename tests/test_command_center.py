@@ -538,7 +538,17 @@ def _nothing_scored_yet(monkeypatch):
     cc._CACHE.update(t=0.0, payload=None)
 
 
+def _settled():
+    """Let a background scoring build that a request started finish (before the test
+    changes the files under it)."""
+    import threading
+    for t in threading.enumerate():
+        if t.name == "command-score":
+            t.join(10)
+
+
 def _rebuild():
+    _settled()
     cc._CACHE.update(t=0.0, payload=None)
     return cc.build_payload()
 
@@ -557,20 +567,21 @@ def test_an_unreadable_ledger_keeps_the_last_good_rules_and_every_other_panel(tm
     stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     cc.HEALTH_LOG.write_text(f"{stamp} healthy fails=0 warns=0\n", encoding="utf-8")
     good = cc.build_payload()
-    assert good["errors"] == [] and good["scored_at"] == good["generated"]
+    assert good["errors"] == [] and good["scored_at"] <= good["generated"]
     assert good["kpi"]["rules"] == 4 and len(good["rules"]) == 4
     for ledger in (cc.CRYPTO_LEDGER, sp.LEDGER, sp.RULES):
         saved = ledger.read_bytes()
         _unreadable(ledger)
         p = _rebuild()
         assert "error" not in cc.make_app().test_client().get("/api/command").get_json()
+        _settled()                       # (that request started a rescoring: let it end)
         assert [e["panel"] for e in p["errors"]] == ["rules"], p["errors"]
         assert "could not be read" in p["errors"][0]["error"]
         # the last good block, WHOLE, with its own time - never one ledger scored alone:
         # every rule is judged in one family, so half of it would give other verdicts
         assert (p["rules"], p["kpi"], p["equity"]) == (good["rules"], good["kpi"],
                                                        good["equity"])
-        assert p["scored_at"] == good["generated"] < p["generated"]
+        assert p["scored_at"] == good["scored_at"] < p["generated"]
         # and every other panel is still there
         assert p["health"]["state"] == "healthy" and p["nominations"] == [NOM]
         crypto = next(t for t in p["traders"] if t["venue"] == "crypto")
@@ -581,7 +592,7 @@ def test_an_unreadable_ledger_keeps_the_last_good_rules_and_every_other_panel(tm
         ledger.rmdir()
         ledger.write_bytes(saved)
     back = _rebuild()
-    assert back["errors"] == [] and back["scored_at"] == back["generated"]
+    assert back["errors"] == [] and good["scored_at"] < back["scored_at"] <= back["generated"]
     assert back["kpi"] == good["kpi"]
 
 
@@ -622,7 +633,7 @@ def test_a_malformed_ledger_row_stops_the_scoring_and_nothing_else(tmp_path, mon
                             "rule": "C0", "price": 0.9, "won": True, "pnl": "n/a"}) + "\n")
     p = _rebuild()
     assert [e["panel"] for e in p["errors"]] == ["rules"] and "n/a" in p["errors"][0]["error"]
-    assert p["rules"] == good["rules"] and p["scored_at"] == good["generated"]
+    assert p["rules"] == good["rules"] and p["scored_at"] == good["scored_at"]
     assert len(p["traders"]) == 2 and p["health"]["state"] == "unknown"
 
 
@@ -669,7 +680,7 @@ def test_every_other_panel_fails_alone_too(tmp_path, monkeypatch):
             p = _rebuild()
         assert [(e["panel"], e["error"]) for e in p["errors"]] == [
             (panel, f"could not be read - RuntimeError: {panel} broke")]
-        assert p["kpi"]["rules"] == 0 and p["rules"] == [] and p["scored_at"] == p["generated"]
+        assert p["kpi"]["rules"] == 0 and p["rules"] == [] and p["scored_at"] <= p["generated"]
         assert p["regime"]["current"]["regime"] == "unknown" and p["health"]["state"] == "unknown"
         assert isinstance(p["traders"], list) and p["nominations"] == []
         if panel == "regime":
@@ -791,3 +802,156 @@ def test_the_crypto_trader_is_read_from_its_heartbeat_when_it_has_one(tmp_path, 
     cc.CRYPTO_HEARTBEAT.unlink()
     t = {x["venue"]: x for x in cc.trader_freshness(None)}["crypto"]
     assert t["status"] == "missing" and "could not be read" in t["note"]
+
+
+# ── a poll never re-reads and re-scores both ledgers inside the request ────────────────
+
+def _counting_scored(monkeypatch, delay=0.0):
+    calls = []
+    real = cc._scored
+
+    def scored(*a, **k):
+        calls.append(1)
+        time.sleep(delay)
+        return real(*a, **k)
+    monkeypatch.setattr(cc, "_scored", scored)
+    return calls
+
+
+def _append_close(i, won=True):
+    with cc.CRYPTO_LEDGER.open("a", encoding="utf-8") as f:
+        tk = f"KXBTC15M-26NOV25{i:04d}-B0"
+        f.write(json.dumps({"t": "open", "ts": datetime.now(timezone.utc).isoformat(),
+                            "ticker": tk, "rule": "C0", "price": 0.85, "contracts": 1,
+                            "fee": 0.01, "v": 4, "depth": 20}) + "\n")
+        f.write(json.dumps({"t": "close", "ts": datetime.now(timezone.utc).isoformat(),
+                            "ticker": tk, "rule": "C0", "price": 0.85, "won": won,
+                            "pnl": 0.14 if won else -0.86}) + "\n")
+
+
+def test_the_page_poll_is_served_without_rescoring_when_nothing_changed(tmp_path,
+                                                                        monkeypatch):
+    """The payload was cached 30 s and the page polls every 60 s: the cache never served
+    a poll, and every refresh re-read and re-scored both ledgers inside the request."""
+    _isolate(tmp_path, monkeypatch)
+    _nothing_scored_yet(monkeypatch)
+    _crypto_ledger(cc.CRYPTO_LEDGER, rules=1, n=5)
+    calls = _counting_scored(monkeypatch)
+    first = cc.build_payload()
+    real_time = time.time
+    for k in range(1, 4):                                # three polls, a minute apart
+        monkeypatch.setattr(cc.time, "time", lambda k=k: real_time() + 61.0 * k)
+        p = cc.build_payload()
+        assert p["rules"] == first["rules"] and p["errors"] == []
+    _settled()
+    assert len(calls) == 1                               # was one per poll
+
+
+def test_a_changed_ledger_is_rescored_in_the_background_never_in_the_request(tmp_path,
+                                                                              monkeypatch):
+    """A poll that finds a ledger changed gets the latest block AT ONCE and starts ONE
+    background rescoring; requests that come together never each rescore."""
+    import threading
+    _isolate(tmp_path, monkeypatch)
+    _nothing_scored_yet(monkeypatch)
+    _crypto_ledger(cc.CRYPTO_LEDGER, rules=1, n=5)
+    first = cc.build_payload()
+    calls = _counting_scored(monkeypatch, delay=0.6)
+    _append_close(900)
+    took, bodies = [], []
+
+    def poll():
+        t0 = time.monotonic()
+        bodies.append(cc.build_payload())
+        took.append(time.monotonic() - t0)
+    threads = [threading.Thread(target=poll) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert max(took) < 0.4, took                         # was a whole rescoring, each
+    assert all(b["rules"] == first["rules"] for b in bodies)      # the latest block
+    assert all(b["scored_at"] == first["scored_at"] for b in bodies)
+    _settled()
+    assert len(calls) == 1                               # one rescoring, not three
+    after = cc.build_payload()
+    assert after["rules"][0]["all"]["n"] == first["rules"][0]["all"]["n"] + 1
+    assert after["scored_at"] > first["scored_at"] and after["errors"] == []
+
+
+def test_what_moves_with_the_clock_is_fresh_on_every_poll(tmp_path, monkeypatch):
+    """The scored block is reused while no input changes - but the news regime turns
+    'unknown' hours after the agent stops writing with no file changing, and the trader
+    chips and the watchdog verdict age by the minute. Those are built per request."""
+    _isolate(tmp_path, monkeypatch)
+    _nothing_scored_yet(monkeypatch)
+    _crypto_ledger(cc.CRYPTO_LEDGER, rules=1, n=5)
+    cc.build_payload()
+    seen = []
+    for fn in ("regime_panel", "health_panel"):
+        real = getattr(cc, fn)
+        monkeypatch.setattr(cc, fn, lambda real=real, fn=fn: seen.append(fn) or real())
+    calls = _counting_scored(monkeypatch, delay=0.5)
+    cc.build_payload()
+    cc.build_payload()
+    assert seen.count("regime_panel") == 2 and seen.count("health_panel") == 2
+    _append_close(901)                       # a newer row: the chip has it at once,
+    chip = next(t for t in cc.build_payload()["traders"] if t["venue"] == "crypto")
+    assert chip["age_min"] is not None and chip["age_min"] < 1   # rescoring or not
+    _settled()
+    assert len(calls) == 1
+
+
+def test_while_the_page_is_open_a_changed_ledger_is_rescored_without_waiting_for_a_poll(
+        tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    _nothing_scored_yet(monkeypatch)
+    _crypto_ledger(cc.CRYPTO_LEDGER, rules=1, n=5)
+    cc.build_payload()                                   # the page asked just now
+    calls = _counting_scored(monkeypatch)
+    assert cc._watch_once() is False                     # nothing changed: nothing to do
+    _append_close(902)
+    assert cc._watch_once() is True
+    _settled()
+    assert len(calls) == 1 and cc.build_payload()["rules"][0]["all"]["n"] == 6
+    _append_close(903)
+    monkeypatch.setitem(cc._CACHE, "asked", time.monotonic() - cc.WATCH_IDLE_S - 1)
+    assert cc._watch_once() is False                     # nobody is looking: stay idle
+    assert len(calls) == 1
+
+
+def test_the_first_look_after_an_idle_page_waits_for_the_fresh_rules(tmp_path, monkeypatch):
+    """With the page closed the watcher idles, so the latest block can be hours behind
+    the ledgers. The first request after that waits (up to its wait) for the rebuild it
+    starts instead of showing the old rules; polls while the page is open never wait."""
+    _isolate(tmp_path, monkeypatch)
+    _nothing_scored_yet(monkeypatch)
+    _crypto_ledger(cc.CRYPTO_LEDGER, rules=1, n=5)
+    cc.build_payload()
+    _settled()
+    _append_close(904)
+    monkeypatch.setitem(cc._CACHE, "asked", time.monotonic() - cc.WATCH_IDLE_S - 1)
+    monkeypatch.setitem(cc._CACHE, "t", time.monotonic() - cc.SERVE_MAX_AGE_S - 1)
+    calls = _counting_scored(monkeypatch, delay=0.3)
+    p = cc.build_payload()
+    assert len(calls) == 1 and p["rules"][0]["all"]["n"] == 6 and p["errors"] == []
+
+
+def test_a_build_that_cannot_start_a_thread_says_so_and_is_tried_again(tmp_path,
+                                                                       monkeypatch):
+    import threading
+
+    class NoNewThreads(threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+    _isolate(tmp_path, monkeypatch)
+    _nothing_scored_yet(monkeypatch)
+    _crypto_ledger(cc.CRYPTO_LEDGER, rules=1, n=5)
+    with monkeypatch.context() as m:
+        m.setattr(cc.threading, "Thread", NoNewThreads)
+        t0 = time.monotonic()
+        p = cc.build_payload()
+    assert time.monotonic() - t0 < 1.0                   # nothing is building: no wait
+    assert p["kpi"] is None and [e["panel"] for e in p["errors"]] == ["rules"]
+    assert "can't start new thread" in p["errors"][0]["error"]
+    assert cc.build_payload()["kpi"]["rules"] == 1       # threads start again: so does it

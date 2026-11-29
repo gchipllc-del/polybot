@@ -1,23 +1,24 @@
 """
-Kalshi 15-min trader dashboard — live view of the Phase 2 pipeline.
+Kalshi 15-min trader dashboard — the crypto-15 restart, at a glance.
 
-Flask app + single-page HTML at localhost:5153 (POLYBOT_CRYPTO_DASH_PORT). Auto-refreshes every
-20s. No external JS deps; one inline template.
+Flask app + single-page HTML at localhost:5153 (POLYBOT_CRYPTO_DASH_PORT). Auto-refreshes
+every 20s. No external JS deps; one inline template.
 
 Panels:
-  * Live markets (current cycle's 3 assets — composite, confidence,
-    T-close, threshold-pass indicator)
-  * Open paper trades (riding now, with markets they're tied to)
-  * Recent settled trades (last 15, color-coded won/lost/void)
-  * Per-asset rollup (total, WR, P&L, ROI)
-  * Confidence-bucket calibration (the Phase 3 gate)
-  * Kalshi account balance (signed API call when auth configured)
-  * Cron health (last fire timestamp, count in last 15m)
+  * Trading status (live: never; paper: from the forward ledger itself)
+  * Paper book     (scripts/paper_trader.py's forward-only ledger, its own report)
+  * Shadow book    (scripts/shadow_book.py's replay of the frozen rules)
+  * Stage-0        (scripts/stage0_collector.py's mispricing table)
+  * Account        (the Kalshi balance, cached and fetched on its own thread)
 
-Designed to be safe to run continuously — every endpoint either reads
-local JSONL state or hits public Kalshi/Binance endpoints. The
-account-balance call is the only signed one and degrades gracefully
-when ``kalshi_auth`` isn't configured.
+Seven legacy panels (Cron Health, All-up P&L, Live Markets, Open Paper Trades, Per Asset,
+Calibration, Recent Settled) and the routes /api/live, /api/paper, /api/account and
+/api/cron were removed on 2026-11-25 (owner decision E): they read files only the macOS
+launchd jobs write, so on the Windows PC they said 'No open paper trades' beside the real
+Paper book. The page only ever fetched /api/all.
+
+Everything is read from local files except the balance, the only signed call, which
+degrades gracefully when ``kalshi_auth`` isn't configured.
 """
 
 from __future__ import annotations
@@ -26,122 +27,10 @@ import json
 import os
 import threading
 import time
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).parent.parent
-PAPER_PATH = ROOT / "data" / "kalshi_15min_paper.jsonl"
-SIGNAL_PATH = ROOT / "data" / "kalshi_15min_signal.jsonl"
-LOG_PATH = ROOT / "logs" / "launchd_kalshi_15min.log"
-
-
-# ── Data helpers ─────────────────────────────────────────────────────
-
-def _load_jsonl(p: Path) -> list[dict]:
-    if not p.exists():
-        return []
-    rows: list[dict] = []
-    try:
-        with open(p) as f:
-            for line in f:
-                try:
-                    rows.append(json.loads(line))
-                except (json.JSONDecodeError, TypeError):
-                    continue
-    except OSError:
-        pass
-    return rows
-
-
-def _latest_signal_per_market() -> dict:
-    """Return only the most recent sample per market_ticker.
-
-    We tail the signal jsonl — most-recent rows are the live picture.
-    Dict keyed by ticker to dedup. Caps at last 500 rows for speed.
-    """
-    rows = _load_jsonl(SIGNAL_PATH)
-    rows = rows[-500:] if len(rows) > 500 else rows
-    out: dict = {}
-    for r in rows:
-        tk = r.get("market_ticker")
-        if tk:
-            out[tk] = r
-    return out
-
-
-def _live_markets_payload() -> list[dict]:
-    """Format the live-market panel rows — latest sample per still-open
-    market, sorted by seconds_to_close ascending.
-
-    Includes a `passes_threshold` flag computed from per-asset
-    min_confidence so the UI can highlight imminent trade candidates.
-    """
-    from lib.kalshi_15min_signal import load_assets_config
-
-    cfg = load_assets_config()
-    latest = _latest_signal_per_market()
-    now = datetime.now(timezone.utc)
-    out: list[dict] = []
-    for tk, s in latest.items():
-        close_iso = s.get("close_time") or ""
-        try:
-            close_dt = datetime.fromisoformat(close_iso.replace("Z", "+00:00"))
-        except (ValueError, TypeError):
-            continue
-        # Only show markets that haven't closed yet — be generous (+30s
-        # grace) so windows about to resolve still appear briefly.
-        if (close_dt - now).total_seconds() < -30:
-            continue
-        ind = s.get("indicators") or {}
-        asset = s.get("asset") or "?"
-        asset_cfg = cfg.get(asset, {})
-        thresh = float(asset_cfg.get("min_confidence", 0.35))
-        conf = float(ind.get("confidence", 0) or 0)
-        out.append({
-            "ticker": tk,
-            "asset": asset,
-            "title": s.get("title", "")[:80],
-            "seconds_to_close": (close_dt - now).total_seconds(),
-            "strike": s.get("strike"),
-            "spot": s.get("spot_usd"),
-            "yes_ask": s.get("yes_ask"),
-            "no_ask": s.get("no_ask"),
-            "composite": ind.get("composite"),
-            "confidence": conf,
-            "threshold": thresh,
-            "passes_threshold": conf >= thresh,
-            "theoretical_yes": ind.get("theoretical_yes"),
-            "theo_yes_gap": ind.get("theo_yes_gap"),
-            "direction": ind.get("direction"),
-        })
-    out.sort(key=lambda x: x["seconds_to_close"])
-    return out
-
-
-def _paper_payload() -> dict:
-    """All-up paper-trade view: open trades + recent settled +
-    per-asset rollup + confidence-bucket calibration.
-
-    Delegates aggregation to ``kalshi_15min_paper.summary`` for the
-    rollup so the dashboard never duplicates that math.
-    """
-    from lib.kalshi_15min_paper import summary
-
-    rows = _load_jsonl(PAPER_PATH)
-    open_trades = [r for r in rows if r.get("status") == "open"]
-    settled = [r for r in rows if r.get("status") != "open"]
-    # Sort by when they actually RESOLVED (intra-window exits resolve
-    # mid-window, regular settlements at close), falling back to
-    # opened_at for any legacy row missing resolved_at.
-    settled.sort(
-        key=lambda r: r.get("resolved_at") or r.get("opened_at", ""),
-        reverse=True,
-    )
-    return {
-        "summary": summary(),
-        "open_trades": open_trades[:20],
-        "recent_settled": settled[:15],
-    }
 
 
 # ── the Kalshi balance: one cached value per process, fetched in the background ──
@@ -255,73 +144,299 @@ def _account_payload() -> dict:
     return account_snapshot()
 
 
-def _cron_health_payload() -> dict:
-    """Quick check: when did the cron last fire, how many times in the
-    last 15 minutes? Reads the launchd stdout log.
-    """
-    if not LOG_PATH.exists():
-        return {"log_exists": False}
-    try:
-        mtime = datetime.fromtimestamp(LOG_PATH.stat().st_mtime, tz=timezone.utc)
-    except OSError:
-        return {"log_exists": False}
-    # Count "=== Kalshi 15-min signal cycle" headers in last 15min worth of rows.
-    # The log is small (cron fires once per minute, each output ~10 lines).
-    cutoff = datetime.now(timezone.utc) - timedelta(minutes=15)
-    try:
-        text = LOG_PATH.read_text()
-    except OSError:
-        return {"log_exists": True, "last_modified": mtime.isoformat(),
-                "cycles_last_15m": None}
-    cycles_15m = text.count("=== Kalshi 15-min signal cycle")
-    # Best-effort: count is over the ENTIRE log; trim heuristically by file age
-    age_min = (datetime.now(timezone.utc) - mtime).total_seconds() / 60.0
-    return {
-        "log_exists": True,
-        "last_modified": mtime.isoformat(),
-        "age_minutes": round(age_min, 1),
-        "total_cycles_in_log": cycles_15m,
-        "expected_15m": 15,  # cron is every 60s
-    }
+# ── the two big files, read incrementally ─────────────────────────────────────
+#
+# Each rebuild used to parse the whole collector log TWICE (Stage-0, then Shadow) and the
+# paper ledger twice (Trading status, then Paper book), holding every row in a list:
+# 11-13 s of CPU and 0.9-1.1 GB per rebuild at today's size, growing by about 0.25 s and
+# 20 MB a day, once a minute while a tab is open and every 15 minutes for the watchdog.
+#
+# Now one reader per file (lib.jsonl_io.Follower) reads only what was appended since the
+# last rebuild and keeps ONLY the rows the reports can ever use; those rows go to the
+# repo's own report functions - stage0_collector.build_report, shadow_book.build and
+# paper_trader.build_report - so the page and the CLI reports cannot drift apart: nothing
+# of the join, the fees or the P&L is written a second time here, only "which rows can
+# never matter" (pinned against the whole-file result in tests/test_kalshi_dashboard_
+# incremental.py). A row whose classification raises is kept as it is, so the report
+# raises on it exactly as it did on the whole file.
+#
+# The file can be REPLACED under us (the collector's daily rotation moves rows older
+# than 30 days into data/archive/) or shrink: the Follower notices and the reader starts
+# over from the top. An old row edited in place at the same size is invisible to an
+# offset reader, so each reader also starts over every FULL_REREAD_S. A file is open only
+# for the length of one read - Windows cannot replace a file someone holds open.
+
+FULL_REREAD_S = 3600.0
 
 
-# ── Flask app ────────────────────────────────────────────────────────
+def _scripts_module(name: str):
+    import importlib
+    import sys as _sys
+    sdir = str(ROOT / "scripts")
+    if sdir not in _sys.path:
+        _sys.path.insert(0, sdir)
+    return importlib.import_module(name)
+
+
+def _slim(r: dict, keys) -> dict:
+    return {k: r[k] for k in keys if k in r}
+
+
+class _Incremental:
+    """A Follower plus the compact state built from it. Subclasses: _reset() and _feed()."""
+
+    def _begin(self) -> None:
+        """Called before each read (look up what _feed needs once, not per row)."""
+
+    def __init__(self, path: Path, clock=time.monotonic):
+        from lib.jsonl_io import Follower
+        self.path = Path(path)
+        self._follower = Follower(self.path)
+        self._clock = clock
+        self._full_at = None
+        self._lock = threading.Lock()
+        self.version = 0                 # moves whenever the kept state changed
+        self._reset()
+
+    def refresh(self) -> None:
+        """Take in what was appended since the last call. A file that exists but cannot
+        be opened (locked, a directory) RAISES, as the whole-file read did - unknown must
+        not read as empty. A missing file is no rows."""
+        try:
+            open(self.path, "rb").close()
+        except FileNotFoundError:
+            pass
+        now = self._clock()
+        if self._full_at is None or now - self._full_at >= FULL_REREAD_S:
+            self._follower.rewind()
+        self._begin()
+        restarted, lines = self._follower.poll()
+        if restarted:
+            self._full_at = now
+            self._reset()
+            self.version += 1
+        n = 0
+        try:
+            for line in lines:           # streamed: the file is held only while this runs
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                self._feed(row)
+                n += 1
+        except BaseException:
+            self._follower.rewind()      # half-taken state: start over next time
+            raise
+        finally:
+            close = getattr(lines, "close", None)
+            if close:
+                close()
+        if n:
+            self.version += 1
+
+
+class _CollectorRows(_Incremental):
+    """The collector log, cut down to what stage0_collector.build_report and
+    shadow_book.build can ever select: every settle row, the first obs per (ticker, time
+    band), and the first qualifying obs per (ticker, shadow rule) - with its book, which
+    shadow_book.build reads to count fills. Kept in file order."""
+
+    _OBS_KEYS = ("t", "ticker", "mins_left", "yes_ask", "no_ask", "ts")
+
+    def _begin(self) -> None:
+        self._s0 = _scripts_module("stage0_collector")
+        self._sb = _scripts_module("shadow_book")
+
+    def _reset(self) -> None:
+        self.kept: list = []
+        self._first: set = set()         # (ticker, band) taken  - stage0 join
+        self._picked: set = set()        # (ticker, rule) taken  - shadow book
+
+    def _stage0_new(self, r: dict, s0) -> bool:
+        # stage0_collector.build_report: the first obs per (ticker, band)
+        if r.get("mins_left") is None:
+            return False
+        band = next((b[2] for b in s0.TIME_BANDS if b[0] <= r["mins_left"] < b[1]), None)
+        if band is None:
+            return False
+        key = (r["ticker"], band)
+        if key in self._first:
+            return False
+        self._first.add(key)
+        return True
+
+    def _shadow_new(self, r: dict, sb) -> bool:
+        # shadow_book.build: the first qualifying obs per (ticker, rule) - the same tests
+        band = sb._band_of(r.get("mins_left"))
+        if band is None:
+            return False
+        ya, na = r.get("yes_ask"), r.get("no_ask")
+        if ya is None or na is None:
+            return False
+        try:
+            ya, na = float(ya), float(na)
+        except (TypeError, ValueError):
+            return False
+        fav_ask = ya if ya >= na else na
+        lng_ask = na if ya >= na else ya
+        new = False
+        for rule in sb.RULES:
+            if rule["band"] != band:
+                continue
+            ask = fav_ask if rule["side"] == "favorite" else lng_ask
+            if not (rule["lo"] <= ask < rule["hi"]):
+                continue
+            key = (r.get("ticker"), rule["name"])
+            if key not in self._picked:
+                self._picked.add(key)
+                new = True
+        return new
+
+    def _feed(self, r) -> None:
+        if not isinstance(r, dict):
+            self.kept.append(r)          # the reports raise on it, as on the whole file
+            return
+        t = r.get("t")
+        if t == "settle":
+            self.kept.append(_slim(r, ("t", "ticker", "result")))
+            return
+        if t != "obs":
+            return
+        s0, sb = self._s0, self._sb
+        odd = False
+        try:
+            for_stage0 = self._stage0_new(r, s0)
+        except Exception:  # noqa: BLE001 - build_report raises on this row too
+            odd, for_stage0 = True, False
+        try:
+            for_shadow = self._shadow_new(r, sb)
+        except Exception:  # noqa: BLE001 - shadow_book.build raises on this row too
+            odd, for_shadow = True, False
+        if odd:
+            self.kept.append(r)
+        elif for_shadow:
+            self.kept.append(_slim(r, self._OBS_KEYS + ("book",)))
+        elif for_stage0:
+            self.kept.append(_slim(r, self._OBS_KEYS))
+
+    def rows(self) -> tuple[list, int]:
+        with self._lock:
+            self.refresh()
+            return list(self.kept), self.version
+
+
+class _LedgerRows(_Incremental):
+    """The crypto paper ledger, cut down to what paper_trader.build_report can ever use:
+    every close row (its P&L fields), the open rows of every position not yet closed (a
+    close anywhere removes its key, in open_positions), and the first open row with a
+    time stamp ('since'). Plus the count of open rows, for Trading status."""
+
+    _CLOSE_KEYS = ("t", "ticker", "rule", "won", "pnl")
+
+    def _reset(self) -> None:
+        self.opens: list = []            # open rows that can still matter, file order
+        self.closes: list = []           # slim close rows (and rows of an odd shape)
+        self.n_open_rows = 0             # every dict row with t == "open"
+        self._closed: set = set()
+        self._since = None               # the first open row with a time stamp
+        self._prune_at = 0
+
+    @staticmethod
+    def _key(r: dict):
+        try:
+            key = (r["ticker"], r["rule"])
+            hash(key)
+            return key
+        except Exception:  # noqa: BLE001 - open_positions raises on it: keep the row
+            return None
+
+    def _feed(self, r) -> None:
+        if not isinstance(r, dict):
+            self.closes.append(r)        # build_report raises on it, as on the whole file
+            return
+        t = r.get("t")
+        if t == "open":
+            self.n_open_rows += 1
+            if self._since is None and r.get("ts"):
+                self._since = r
+            self.opens.append(r)
+        elif t == "close":
+            self.closes.append(_slim(r, self._CLOSE_KEYS))
+            key = self._key(r)
+            if key is not None:
+                self._closed.add(key)
+
+    def _prune(self) -> None:
+        if len(self.opens) < 2 * self._prune_at + 64:
+            return
+        keep = []
+        for r in self.opens:
+            key = self._key(r)
+            if key is None or key not in self._closed or r is self._since:
+                keep.append(r)
+        self.opens = keep
+        self._prune_at = len(keep)
+
+    def rows(self) -> tuple[list, int, int]:
+        """(rows for paper_trader.build_report, open-row count, version)."""
+        with self._lock:
+            self.refresh()
+            self._prune()
+            return self.opens + self.closes, self.n_open_rows, self.version
+
+
+_READERS: dict = {}
+_READERS_LOCK = threading.Lock()
+
+
+def _reader(kind, path) -> _Incremental:
+    """One reader per (kind, file) for the life of the process."""
+    key = (kind.__name__, str(Path(path).resolve()))
+    with _READERS_LOCK:
+        rd = _READERS.get(key)
+        if rd is None:
+            rd = _READERS[key] = kind(Path(path))
+        return rd
+
+
+_PANELS: dict = {}           # panel -> (version, payload): no new rows, no new report
+
+
+def _cached(name: str, version, build):
+    hit = _PANELS.get(name)
+    if hit is not None and hit[0] == version:
+        return hit[1]
+    payload = build()
+    _PANELS[name] = (version, payload)
+    return payload
+
 
 def _stage0_payload() -> dict:
     """Stage-0 mispricing-experiment summary (the restart's $0 test). Reuses the
     collector's own join logic so dashboard and CLI report always agree. Defensive:
-    any error -> {'error': ...} so the page never blanks."""
-    import sys as _sys
+    any error -> {'error': ...} so the page never blanks. Undecodable bytes cost their
+    own line only (replaced, then it fails json.loads like a torn line)."""
     try:
-        sdir = str(ROOT / "scripts")
-        if sdir not in _sys.path:
-            _sys.path.insert(0, sdir)
-        import stage0_collector as s0
-        rows = []
-        if s0.LOG.exists():
-            # errors="replace": one undecodable byte (a disk fault, a foreign writer) must
-            # cost its own line - which then fails json.loads like any torn line - not the
-            # whole panel for good: the log is append-only, so the byte never goes away
-            for line in s0.LOG.read_text(encoding="utf-8", errors="replace").splitlines():
-                try:
-                    rows.append(json.loads(line))
-                except json.JSONDecodeError:
-                    pass
-        rep = s0.build_report(rows)
-        cells = []
-        for band in [b[2] for b in s0.TIME_BANDS]:
-            for lo, hi in s0.BUCKETS:
-                cell = rep["table"].get((band, f"{lo:02d}-{hi:02d}c"))
-                if not cell or not cell["n"]:
-                    continue
-                n = cell["n"]
-                cells.append({"band": band, "bucket": f"{lo}-{hi}c", "n": n,
-                              "avg_cost": cell["cost"] / n,
-                              "realized": cell["wins"] / n,
-                              "gap": cell["wins"] / n - cell["cost"] / n,
-                              "fee": cell["fee"] / n})
-        return {"joined": rep["joined"], "n_settles": rep["n_settles"],
-                "verdict_ready": rep["joined"] >= 1500, "cells": cells}
+        s0 = _scripts_module("stage0_collector")
+        rows, version = _reader(_CollectorRows, s0.LOG).rows()
+
+        def build():
+            rep = s0.build_report(rows)
+            cells = []
+            for band in [b[2] for b in s0.TIME_BANDS]:
+                for lo, hi in s0.BUCKETS:
+                    cell = rep["table"].get((band, f"{lo:02d}-{hi:02d}c"))
+                    if not cell or not cell["n"]:
+                        continue
+                    n = cell["n"]
+                    cells.append({"band": band, "bucket": f"{lo}-{hi}c", "n": n,
+                                  "avg_cost": cell["cost"] / n,
+                                  "realized": cell["wins"] / n,
+                                  "gap": cell["wins"] / n - cell["cost"] / n,
+                                  "fee": cell["fee"] / n})
+            return {"joined": rep["joined"], "n_settles": rep["n_settles"],
+                    "verdict_ready": rep["joined"] >= 1500, "cells": cells}
+        return _cached("stage0", (str(s0.LOG), version), build)
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)[:200]}
 
@@ -329,40 +444,40 @@ def _stage0_payload() -> dict:
 def _shadow_payload() -> dict:
     """Shadow-book replay: what the frozen pre-registered rules WOULD have earned on
     already-collected data, after real Kalshi fees. No orders, no paper ledger."""
-    import sys as _sys
     try:
-        sdir = str(ROOT / "scripts")
-        if sdir not in _sys.path:
-            _sys.path.insert(0, sdir)
-        import shadow_book as sb
-        rep = sb.build(sb._load(sb.LOG))
-        rules = []
-        for name, r in rep["rules"].items():
-            rules.append({"name": name, "thesis": r["thesis"], "band": r["band"],
-                          "side": r["side"], "price_range": r["price_range"],
-                          "n": r["n"], "win_rate": r["win_rate"], "net": r["net"],
-                          "fees": r["fees"], "net_per_trade": r["net_per_trade"],
-                          "wr_ci95": r["wr_ci95"], "meaningful": r["meaningful"],
-                          "depth_known": r["depth_known"], "fillable": r["fillable"]})
-        return {"rules": rules, "n_settled_markets": rep["n_settled_markets"],
-                "min_n": sb.MIN_N_MEANINGFUL}
+        sb = _scripts_module("shadow_book")
+        rows, version = _reader(_CollectorRows, sb.LOG).rows()
+
+        def build():
+            rep = sb.build(rows)
+            rules = []
+            for name, r in rep["rules"].items():
+                rules.append({"name": name, "thesis": r["thesis"], "band": r["band"],
+                              "side": r["side"], "price_range": r["price_range"],
+                              "n": r["n"], "win_rate": r["win_rate"], "net": r["net"],
+                              "fees": r["fees"], "net_per_trade": r["net_per_trade"],
+                              "wr_ci95": r["wr_ci95"], "meaningful": r["meaningful"],
+                              "depth_known": r["depth_known"], "fillable": r["fillable"]})
+            return {"rules": rules, "n_settled_markets": rep["n_settled_markets"],
+                    "min_n": sb.MIN_N_MEANINGFUL}
+        return _cached("shadow", (str(sb.LOG), version), build)
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)[:200]}
 
 
 def _paper_crypto_payload() -> dict:
     """Forward-only paper book for the crypto-15 restart (scripts/paper_trader.py)."""
-    import sys as _sys
     try:
-        sdir = str(ROOT / "scripts")
-        if sdir not in _sys.path:
-            _sys.path.insert(0, sdir)
-        import paper_trader as pt
-        rep = pt.build_report(pt._load(pt.LEDGER))
-        rep["by_rule"] = [{"rule": k, **v} for k, v in rep.get("by_rule", {}).items()]
-        rep["windows"] = rep.get("windows", 0)
-        rep["open_positions"] = rep.get("open_positions", [])[:10]
-        return rep
+        pt = _scripts_module("paper_trader")
+        rows, _, version = _reader(_LedgerRows, pt.LEDGER).rows()
+
+        def build():
+            rep = pt.build_report(rows)
+            rep["by_rule"] = [{"rule": k, **v} for k, v in rep.get("by_rule", {}).items()]
+            rep["windows"] = rep.get("windows", 0)
+            rep["open_positions"] = rep.get("open_positions", [])[:10]
+            return rep
+        return _cached("paper_crypto", (str(pt.LEDGER), version), build)
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)[:200]}
 
@@ -375,13 +490,8 @@ def _trading_status_payload() -> dict:
     _build_all). It used to be swallowed and counted as zero rows, so a locked ledger read
     'PAPER OFF ... PAPER ARMED - waiting for a frozen rule to fire' while the Paper book
     panel beside it showed the read error: unknown reported as zero."""
-    import sys as _sys
-    sdir = str(ROOT / "scripts")
-    if sdir not in _sys.path:
-        _sys.path.insert(0, sdir)
-    import paper_trader as pt
-    paper_rows = len([r for r in pt._load(pt.LEDGER)
-                      if isinstance(r, dict) and r.get("t") == "open"])
+    pt = _scripts_module("paper_trader")
+    _, paper_rows, _ = _reader(_LedgerRows, pt.LEDGER).rows()
     return {
         "live": False,
         "paper": paper_rows > 0,
@@ -426,9 +536,6 @@ def _build_all() -> dict:
         except Exception as e:  # noqa: BLE001
             return {"error": str(e)[:200]}
     return {
-        "live": safe(_live_markets_payload),
-        "paper": safe(_paper_payload),
-        "cron": safe(_cron_health_payload),
         "stage0": safe(_stage0_payload),
         "shadow": safe(_shadow_payload),
         "trading": safe(_trading_status_payload),
@@ -511,22 +618,6 @@ def make_app():
     @app.route("/")
     def index():
         return render_template_string(_TEMPLATE)
-
-    @app.route("/api/live")
-    def api_live():
-        return jsonify(_live_markets_payload())
-
-    @app.route("/api/paper")
-    def api_paper():
-        return jsonify(_paper_payload())
-
-    @app.route("/api/account")
-    def api_account():
-        return jsonify(_account_payload())
-
-    @app.route("/api/cron")
-    def api_cron():
-        return jsonify(_cron_health_payload())
 
     @app.route("/api/all")
     def api_all():
@@ -632,7 +723,7 @@ tr:last-child td { border-bottom: none; }
   <h1>Kalshi 15-min Trader</h1>
   <div class="nav">
     <a href="http://localhost:5153/" class="active">₿ Crypto 15-min</a>
-    <a href="http://localhost:5154/">🌡 Weather</a>
+    <a href="http://localhost:5155/">Command center</a>
   </div>
   <div class="sub" id="ts">loading…</div>
 
@@ -640,14 +731,6 @@ tr:last-child td { border-bottom: none; }
     <div class="panel" id="account-panel">
       <h2>Account</h2>
       <div id="account">…</div>
-    </div>
-    <div class="panel" id="cron-panel">
-      <h2>Cron Health</h2>
-      <div id="cron">…</div>
-    </div>
-    <div class="panel" id="summary-panel">
-      <h2>All-up P&L</h2>
-      <div id="summary">…</div>
     </div>
   </div>
 
@@ -689,48 +772,6 @@ tr:last-child td { border-bottom: none; }
       </tr></thead><tbody id="stage0-tbody"></tbody></table>
     </div>
 
-    <div class="panel">
-      <h2>Live Markets</h2>
-      <table><thead><tr>
-        <th>asset</th><th>T-close</th><th>strike</th><th>spot</th>
-        <th>yes_ask</th><th>theo_yes</th><th>gap</th>
-        <th>composite</th><th>conf</th><th>fires?</th>
-      </tr></thead><tbody id="live-tbody"></tbody></table>
-    </div>
-    <div class="panel">
-      <h2>Open Paper Trades</h2>
-      <table><thead><tr>
-        <th>asset</th><th>side</th><th>fill</th><th>size</th>
-        <th>conf</th><th>composite</th><th>strike</th><th>title</th>
-      </tr></thead><tbody id="open-tbody"></tbody></table>
-    </div>
-  </div>
-
-  <div class="grid" style="margin-top: 12px;">
-    <div class="panel">
-      <h2>Per Asset (settled)</h2>
-      <table><thead><tr>
-        <th>asset</th><th>total</th><th>W</th><th>L</th>
-        <th>WR</th><th>P&L</th><th>ROI</th>
-      </tr></thead><tbody id="by-asset-tbody"></tbody></table>
-    </div>
-    <div class="panel">
-      <h2>Calibration (by confidence bucket)</h2>
-      <table><thead><tr>
-        <th>bucket</th><th>settled</th><th>wins</th><th>WR</th><th>P&L</th>
-      </tr></thead><tbody id="bucket-tbody"></tbody></table>
-      <div class="tiny" style="margin-top: 8px;">
-        Phase 3 gate: WR should monotonically rise with confidence bucket.
-      </div>
-    </div>
-  </div>
-
-  <div class="panel" style="margin-top: 12px;">
-    <h2>Recent Settled (last 15)</h2>
-    <table><thead><tr>
-      <th>opened</th><th>asset</th><th>side</th><th>fill</th>
-      <th>conf</th><th>status</th><th>pnl</th><th>title</th>
-    </tr></thead><tbody id="settled-tbody"></tbody></table>
   </div>
 
 <script>
@@ -739,29 +780,7 @@ function fmt(v, d=2) {
   if (typeof v === 'number') return v.toFixed(d);
   return String(v);
 }
-function fmtT(s) {
-  if (s === null || s === undefined) return '—';
-  if (s < 0) return '<span class="muted">closed</span>';
-  if (s < 60) return s.toFixed(0) + 's';
-  const m = Math.floor(s / 60), sec = Math.floor(s % 60);
-  return m + 'm' + (sec<10?'0':'') + sec + 's';
-}
-function fmtPnl(v) {
-  if (v === null || v === undefined) return '—';
-  const c = v > 0 ? 'green' : v < 0 ? 'red' : 'muted';
-  const sign = v >= 0 ? '+' : '';
-  return '<span class="' + c + '">$' + sign + fmt(v) + '</span>';
-}
-function fmtPct(v) {
-  if (v === null || v === undefined) return '—';
-  return (v*100).toFixed(1) + '%';
-}
 function pnlClass(v) { return v > 0 ? 'green' : v < 0 ? 'red' : 'muted'; }
-function statusClass(s) {
-  if (s === 'won' || s === 'won_early') return 'green';
-  if (s === 'lost' || s === 'cut_loss') return 'red';
-  if (s === 'void') return 'yellow'; return 'muted';
-}
 
 const STALE_S = 180;   // a snapshot older than this is called STALE, in words
 let LOADED = false;    // has this page drawn a snapshot yet?
@@ -838,26 +857,6 @@ async function refresh() {
 
     // Account
     renderAccount(data.account || {});
-
-    // Cron health
-    const c = data.cron || {};
-    const age = c.age_minutes;
-    const ageClass = age == null ? 'muted' : age < 2 ? 'green' : age < 5 ? 'yellow' : 'red';
-    const cronHtml = c.log_exists
-      ? '<div class="bigstat"><span class="v ' + ageClass + '">' + fmt(age,1) + 'm</span><span class="k">since last cycle</span></div>' +
-        '<div class="bigstat"><span class="v">' + (c.total_cycles_in_log||0) + '</span><span class="k">cycles in log</span></div>'
-      : '<div class="muted">log not found — is the launchd job loaded?</div>';
-    document.getElementById('cron').innerHTML = cronHtml;
-
-    // Summary
-    const s = (data.paper && data.paper.summary) || {};
-    const summaryHtml = s.total_trades > 0
-      ? '<div class="bigstat"><span class="v">' + s.total_trades + '</span><span class="k">trades</span></div>' +
-        '<div class="bigstat"><span class="v">' + fmtPct(s.win_rate) + '</span><span class="k">WR (settled)</span></div>' +
-        '<div class="bigstat"><span class="v ' + pnlClass(s.total_paper_pnl) + '">$' + fmt(s.total_paper_pnl) + '</span><span class="k">paper P&L</span></div>' +
-        '<div class="bigstat"><span class="v ' + pnlClass(s.roi_pct) + '">' + fmtPct(s.roi_pct) + '</span><span class="k">ROI</span></div>'
-      : '<div class="muted">No trades yet.</div>';
-    document.getElementById('summary').innerHTML = summaryHtml;
 
     // Trading status — the unambiguous answer to "are we trading?"
     const tr = data.trading || {};
@@ -969,93 +968,6 @@ async function refresh() {
               '<td class="' + rc + '">' + read + '</td></tr>';
           }).join('');
     }
-
-    // Live markets
-    const liveBody = document.getElementById('live-tbody');
-    const live = Array.isArray(data.live) ? data.live : [];
-    const liveErr = (data.live && data.live.error) ? ' (' + data.live.error + ')' : '';
-    liveBody.innerHTML = live.length === 0
-      ? '<tr><td colspan="10" class="muted">No active markets right now.' + liveErr + '</td></tr>'
-      : live.map(m => {
-          const rowClass = m.passes_threshold ? 'pass' : '';
-          const gap = m.theo_yes_gap;
-          const gapClass = gap > 0.02 ? 'green' : gap < -0.02 ? 'red' : 'muted';
-          return '<tr class="' + rowClass + '">' +
-            '<td>' + m.asset + '</td>' +
-            '<td>' + fmtT(m.seconds_to_close) + '</td>' +
-            '<td class="right">$' + fmt(m.strike, m.strike < 1000 ? 2 : 0) + '</td>' +
-            '<td class="right">$' + fmt(m.spot, m.spot < 1000 ? 2 : 0) + '</td>' +
-            '<td class="right">' + fmt(m.yes_ask, 3) + '</td>' +
-            '<td class="right">' + fmt(m.theoretical_yes, 3) + '</td>' +
-            '<td class="right ' + gapClass + '">' + (gap >= 0 ? '+' : '') + fmt(gap*100, 1) + 'pp</td>' +
-            '<td class="right">' + fmt(m.composite, 2) + '</td>' +
-            '<td class="right">' + fmtPct(m.confidence) + ' / ' + fmtPct(m.threshold) + '</td>' +
-            '<td>' + (m.passes_threshold ? '<span class="green">✓</span>' : '<span class="muted">·</span>') + '</td>' +
-          '</tr>';
-        }).join('');
-
-    // Open paper
-    const openBody = document.getElementById('open-tbody');
-    const open = (data.paper && data.paper.open_trades) || [];
-    openBody.innerHTML = open.length === 0
-      ? '<tr><td colspan="8" class="muted">No open paper trades.</td></tr>'
-      : open.map(t =>
-          '<tr><td>' + (t.asset||'?') + '</td>' +
-          '<td>' + t.side + '</td>' +
-          '<td class="right">' + fmt(t.fill_price, 3) + '</td>' +
-          '<td class="right">' + fmt(t.our_size, 1) + '</td>' +
-          '<td class="right">' + fmtPct(t.confidence) + '</td>' +
-          '<td class="right">' + fmt(t.composite, 2) + '</td>' +
-          '<td class="right">$' + fmt(t.strike, t.strike < 1000 ? 2 : 0) + '</td>' +
-          '<td class="muted">' + (t.title||'').slice(0,40) + '</td></tr>'
-        ).join('');
-
-    // Per-asset rollup
-    const byAssetBody = document.getElementById('by-asset-tbody');
-    const ba = (s.by_asset || {});
-    const baEntries = Object.entries(ba).sort();
-    byAssetBody.innerHTML = baEntries.length === 0
-      ? '<tr><td colspan="7" class="muted">No data.</td></tr>'
-      : baEntries.map(([asset, b]) =>
-          '<tr><td>' + asset + '</td>' +
-          '<td class="right">' + b.total + '</td>' +
-          '<td class="right green">' + (b.won||0) + '</td>' +
-          '<td class="right red">' + (b.lost||0) + '</td>' +
-          '<td class="right">' + fmtPct(b.win_rate) + '</td>' +
-          '<td class="right">' + fmtPnl(b.pnl) + '</td>' +
-          '<td class="right ' + pnlClass(b.roi_pct) + '">' + fmtPct(b.roi_pct) + '</td></tr>'
-        ).join('');
-
-    // Confidence buckets
-    const bkBody = document.getElementById('bucket-tbody');
-    const bk = (s.by_confidence_bucket || {});
-    const bkEntries = Object.entries(bk).sort();
-    bkBody.innerHTML = bkEntries.length === 0
-      ? '<tr><td colspan="5" class="muted">No settled trades yet.</td></tr>'
-      : bkEntries.map(([bucket, b]) => {
-          const wr = b.settled > 0 ? b.wins / b.settled : 0;
-          return '<tr><td>' + bucket + '</td>' +
-            '<td class="right">' + b.settled + '</td>' +
-            '<td class="right">' + b.wins + '</td>' +
-            '<td class="right">' + fmtPct(wr) + '</td>' +
-            '<td class="right">' + fmtPnl(b.pnl) + '</td></tr>';
-        }).join('');
-
-    // Recent settled
-    const settledBody = document.getElementById('settled-tbody');
-    const rs = (data.paper && data.paper.recent_settled) || [];
-    settledBody.innerHTML = rs.length === 0
-      ? '<tr><td colspan="8" class="muted">No settled trades yet.</td></tr>'
-      : rs.map(t =>
-          '<tr><td class="tiny">' + (t.opened_at||'').slice(11,19) + '</td>' +
-          '<td>' + (t.asset||'?') + '</td>' +
-          '<td>' + t.side + '</td>' +
-          '<td class="right">' + fmt(t.fill_price, 3) + '</td>' +
-          '<td class="right">' + fmtPct(t.confidence) + '</td>' +
-          '<td class="' + statusClass(t.status) + '">' + t.status + '</td>' +
-          '<td class="right">' + fmtPnl(t.paper_pnl) + '</td>' +
-          '<td class="muted">' + (t.title||'').slice(0,50) + '</td></tr>'
-        ).join('');
 
   } catch (e) {
     const el = document.getElementById('ts');

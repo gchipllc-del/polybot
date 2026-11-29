@@ -6,6 +6,7 @@ import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import run_dashboards as rd  # noqa: E402
@@ -56,3 +57,29 @@ def test_no_sweep_off_windows():
     assert calls == []
     if rd.os.name != "nt":
         assert rd._kill_on_close_job() is None and rd._adopt(None, object()) is False
+
+
+# ── the weather page is retired (owner decision E, 2026-11-25) ────────────────────────
+
+def test_the_weather_page_is_not_started_and_not_expected():
+    """It read files only the macOS launchd jobs write, so on the PC it said 'No open
+    paper trades' while the sleeve trader held hourly-temperature positions. Retiring it
+    takes it off the supervisor's list AND the watchdog's port list in one go - with only
+    the first, the watchdog reports '[FAIL] ports: weather dashboard NOT listening'."""
+    import healthcheck as hc
+    import lib.kalshi_dashboard as kd
+    assert [n for n, _, _ in rd.DASHBOARDS] == ["crypto", "command"]
+    assert all(port != 5154 for _, _, port in rd.DASHBOARDS)
+    assert all(port != 5154 for _, port in hc.PORTS)
+    assert [p for _, p in hc.PORTS] == [p for _, _, p in rd.DASHBOARDS]
+    assert "localhost:5154" not in kd._TEMPLATE and "Weather</a>" not in kd._TEMPLATE
+
+
+def test_a_weather_dashboard_left_running_from_before_is_swept(monkeypatch):
+    """A weather page still running from an earlier supervisor would keep serving the
+    retired page on 5154 for good: the startup sweep stops it like any leftover of ours."""
+    monkeypatch.setattr(rd.time, "sleep", lambda s: None)
+    calls = []
+    cmdlines = {4422: r'"C:\Python312\python.exe" C:\polybot\main.py kalshi-weather-dashboard --port=5154'}
+    assert rd._sweep_stale(run=_fake_run(cmdlines, calls), windows=True) == 1
+    assert [a[2] for a in calls if a[0] == "taskkill"] == ["4422"]
