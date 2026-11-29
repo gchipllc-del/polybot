@@ -99,15 +99,23 @@ def test_one_bet_per_event_per_rule_across_cycles(tmp_path):
     assert sorted(r["rule"] for r in opens) == ["FLB_FAV_KXINX", "FLB_LONG_KXINX"]
 
 
-def test_depth_gate_refuses_and_failed_lookups_are_counted(tmp_path):
+def test_depth_gate_refuses_and_failed_lookups_are_counted(tmp_path, monkeypatch):
     rp, lp = _setup(tmp_path)
     get = _getter([mk("KXINX-E1-A", "KXINX-E1", 88, 86)])
     s = sp.run_cycle(get, NOW, rp, lp, depth_fn=lambda t, s, p: 0,
                      regime_fn=lambda: {"regime": "good", "mult": 1.0}, heartbeat=None)
     assert s["opened"] == 0 and s["skipped"]["no_depth"] == 2
+    # VERSION 3 (owner decision A, 2026-11-25): a failed lookup is no fill check passed -
+    # skipped and counted, never booked ungated (this used to assert opened == 2)
     s2 = sp.run_cycle(get, NOW, rp, lp, depth_fn=lambda t, s, p: None,
                       regime_fn=lambda: {"regime": "good", "mult": 1.0}, heartbeat=None)
-    assert s2["opened"] == 2 and s2["ungated"] == 2
+    assert (s2["opened"], s2["ungated"], s2["depth_errors"]) == (0, 0, 2)
+    # with NO credentials configured there is no gate to ask: admitted, counted ungated
+    # no credentials here - and none read from a real .env on a credentialed host
+    monkeypatch.setattr(sp, "_default_depth_fn", lambda: None)
+    s3 = sp.run_cycle(get, NOW, rp, lp, regime_fn=lambda: {"regime": "good", "mult": 1.0},
+                      heartbeat=None, creds_fn=lambda: False)
+    assert (s3["opened"], s3["ungated"], s3["depth_errors"]) == (2, 2, 0)
 
 
 def test_rules_named_after_the_trade_never_count(tmp_path):
@@ -557,7 +565,7 @@ def test_a_sized_order_needs_every_contract_at_the_ask(tmp_path):
                      heartbeat=None)
     opened = {r["rule"]: r for r in sp._load_jsonl(lp) if r.get("t") == "open"}
     assert set(opened) == {"ONE"} and s["skipped"]["no_depth"] == 1    # the 10-lot refused
-    assert opened["ONE"]["v"] == sp.VERSION == 2
+    assert opened["ONE"]["v"] == sp.VERSION >= 2          # 3 since 2026-11-25 (fill errors)
 
 
 def test_register_probes_on_chosen_series(tmp_path, monkeypatch, capsys):

@@ -261,7 +261,8 @@ def test_report_says_how_many_duplicate_closes_it_left_out(paths, monkeypatch, c
 # ── the fill check, shown where verdicts are read ─────────────────────────────
 
 def test_report_shows_per_rule_how_many_positions_had_no_fill_check(paths, monkeypatch, capsys):
-    """An entry whose order-book lookup fails is admitted 'ungated', and sleeve verdicts
+    """An entry booked without a fill check is 'ungated' (since VERSION 3 only with no
+    credentials configured; before, also when a lookup failed), and sleeve verdicts
     count every trade - but `report` printed no ungated figure at all: a ledger with 231
     of 231 positions booked unchecked read like any other."""
     import lib.command_center as cc
@@ -276,12 +277,18 @@ def test_report_shows_per_rule_how_many_positions_had_no_fill_check(paths, monke
                 mk(f"{s}-E{i}-A", f"{s}-E{i}", 98, 97, closes_h=1 + i) for i in range(6)]}
         return {"market": {"result": "yes"}}
 
-    def depth(tk, side, price):                 # KXB's lookups fail: admitted, unchecked
+    def depth(tk, side, price):                 # KXB's lookups fail: skipped (VERSION 3)
         return None if tk.startswith("KXB") else 500.0
 
     s = sp.run_cycle(get, NOW, sp.RULES, sp.LEDGER, depth_fn=depth, regime_fn=lambda: GOOD,
                      heartbeat=None)
-    assert (s["opened"], s["ungated"]) == (12, 6)
+    assert (s["opened"], s["ungated"], s["depth_errors"]) == (6, 0, 6)
+    # ... and booked unchecked by a trader with no credentials configured at all, the one
+    # way an ungated position is still made (KXA's events are taken already)
+    monkeypatch.setattr(sp, "_default_depth_fn", lambda: None)
+    s = sp.run_cycle(get, NOW, sp.RULES, sp.LEDGER, regime_fn=lambda: GOOD, heartbeat=None,
+                     creds_fn=lambda: False)
+    assert (s["opened"], s["ungated"], s["depth_errors"]) == (6, 6, 0)
     s = sp.run_cycle(get, NOW + timedelta(hours=4, minutes=30), sp.RULES, sp.LEDGER,
                      depth_fn=depth, regime_fn=lambda: GOOD, heartbeat=None)
     assert s["closed"] == 8                      # four of each rule's six have settled
@@ -446,11 +453,45 @@ def test_a_cycle_that_raises_still_writes_the_heartbeat_with_every_key(tmp_path)
     assert (s["cycle_error"], s["failed_cycles"]) == (None, 0)
     assert json.loads(hb.read_text(encoding="utf-8")) == s
 
-    # a failed cycle with no heartbeat to carry from says 0 / unknown, and still raises
+    # a failed cycle with no heartbeat to carry from says UNKNOWN (null), never 0 - "0
+    # rules" read as "none registered" (this used to assert 0, 0, 0) - and still raises
     with pytest.raises(OSError):
         cycle(_exchange(), tmp_path, lp, heartbeat=tmp_path / "fresh" / "hb.json")
     s = json.loads((tmp_path / "fresh" / "hb.json").read_text(encoding="utf-8"))
-    assert (s["rules"], s["series"], s["open_now"], s["regime"]) == (0, 0, 0, "unknown")
+    assert tuple(s)[:10] == OLD_KEYS and s["cycle_error"]
+    assert (s["rules"], s["series"], s["open_now"], s["regime"]) == (None, None, None,
+                                                                     "unknown")
+    assert "rules=? " in sp.cycle_line(s) and "open_now=? " in sp.cycle_line(s)
+
+
+def test_readers_take_a_first_failed_heartbeat_as_unknown(tmp_path, monkeypatch, capsys):
+    """The first-ever cycle dies before it reads the registry: the watchdog and the
+    command center must report the FAILED cycle - not 'no sleeve rules yet' - and
+    `report` must not print None."""
+    hb = tmp_path / "hb.json"
+    with pytest.raises(OSError):
+        cycle(_exchange(), tmp_path, tmp_path / "ledger.jsonl", heartbeat=hb)
+    import healthcheck as hc
+    import lib.command_center as cc
+    monkeypatch.setattr(hc, "_data", lambda name: hb if name == hc.SLEEVE_HB
+                        else tmp_path / name)
+    monkeypatch.setattr(hc, "_results", [])
+    monkeypatch.setattr(hc, "_state", {})
+    hc.check_sleeve_paper()
+    said = " ".join(str(r) for r in hc._results)
+    assert "FAIL" in said or "failed" in said
+    assert "no sleeve rules yet" not in said
+    monkeypatch.setattr(sp, "HEARTBEAT", hb)
+    chip = cc._sleeve_trader(NOW.timestamp() + 30)
+    assert chip["status"] == "failing", chip
+    for name, file in (("RULES", "rules.jsonl"), ("LEDGER", "ledger.jsonl")):
+        monkeypatch.setattr(sp, name, tmp_path / file)
+    monkeypatch.setattr(cc, "CRYPTO_LEDGER", tmp_path / "crypto.jsonl")
+    favorites(sp.RULES)
+    capsys.readouterr()
+    assert run_main(monkeypatch, "report") == 0
+    out = capsys.readouterr().out
+    assert "open now ? |" in out and "None" not in out
 
 
 def test_the_run_loop_logs_what_it_prints(paths, monkeypatch, capsys):
@@ -523,6 +564,32 @@ def test_the_log_follows_the_ledger_like_the_lock(paths, monkeypatch):
     monkeypatch.setattr(sp, "LEDGER", ROOT / "data" / "paper_sleeves.jsonl")
     assert sp._log_path() == sp.LOG                          # the real ledger: the real log
     assert sp.LOG.name == "sleeve_paper.log" and sp.LOG.parent.name == "logs"
+
+
+def test_the_log_rolls_over_and_stays_bounded(tmp_path, monkeypatch):
+    """logs/sleeve_paper.log gained a line every two minutes for good. Past
+    LOG_MAX_BYTES it rolls to .1 (one old file kept); a roll Windows refuses - the file
+    open in another process - costs nothing: the line is still written."""
+    assert sp.LOG_MAX_BYTES == 5_000_000
+    monkeypatch.setattr(sp, "LOG_MAX_BYTES", 1000)
+    log = tmp_path / "sleeve_paper.log"
+    for i in range(100):
+        sp._log_line(log, f"line {i:03d} " + "x" * 40)
+    old = log.with_name("sleeve_paper.log.1")
+    assert log.stat().st_size < 1000 + 80 and old.stat().st_size >= 1000
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["sleeve_paper.log",
+                                                         "sleeve_paper.log.1"]
+    assert "line 099" in log.read_text(encoding="utf-8")       # nothing lost at the seam
+    lines = (old.read_text(encoding="utf-8") + log.read_text(encoding="utf-8")).splitlines()
+    assert lines[-1].endswith("line 099 " + "x" * 40) and len(lines) == len(set(lines))
+
+    def refused(src, dst):
+        raise PermissionError("in use by another process")
+    monkeypatch.setattr(sp.os, "replace", refused)
+    size = log.stat().st_size
+    for i in range(30):
+        sp._log_line(log, f"held open {i}")
+    assert log.stat().st_size > size and "held open 29" in log.read_text(encoding="utf-8")
 
 
 def test_a_log_or_console_that_cannot_be_written_never_stops_a_cycle(tmp_path, monkeypatch):
@@ -1030,11 +1097,16 @@ def test_a_rule_using_half_its_slots_keeps_the_every_cycle_poll(tmp_path):
     assert (s2["opened"], s2["skipped"], s2["closed"]) == (1, {}, 0)    # not an hour later
 
 
-def test_an_overdue_market_is_asked_about_when_any_holder_cannot_wait(tmp_path):
+@pytest.mark.parametrize("first", ["ROOMY", "FULL"])
+def test_an_overdue_market_is_asked_about_when_any_holder_cannot_wait(tmp_path, first):
+    """Whichever holder comes first in the ledger: the rule that cannot wait (FULL, at
+    25 open) must keep the every-cycle poll even when the one that can is read last."""
     rp, lp = tmp_path / "rules.jsonl", tmp_path / "ledger.jsonl"
     favorites(rp, "ROOMY", ["S"])
     favorites(rp, "FULL", ["T"])
     shared = [held("X-E1-A", "ROOMY", closed_h=-30), held("X-E1-A", "FULL", closed_h=-30)]
+    if first == "FULL":
+        shared.reverse()
     sp._append(lp, shared + [held(f"T-E{i}-A", "FULL", closed_h=+5) for i in range(24)])
     answers, calls, state = {}, [], {}
     _two_hours(_results(answers, calls), rp, lp, state, cycles=5)
