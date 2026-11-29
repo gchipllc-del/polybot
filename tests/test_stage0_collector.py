@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import stage0_collector as s0  # noqa: E402
 from lib import single_instance as si  # noqa: E402
+from lib.jsonl_io import append_lines  # noqa: E402
 
 T0 = datetime(2026, 11, 25, 12, 0, 20, tzinfo=timezone.utc)
 CLOSE = datetime(2026, 11, 25, 12, 15, tzinfo=timezone.utc)
@@ -360,3 +361,344 @@ def test_the_collector_only_measures_the_clock_it_never_corrects_its_rows(sample
         pytest.approx(14 + 40 / 60)] * 2
     assert abs(s0.clock_skew_since(0.0) - 3600) < 1.1
     assert len(samples) == 6          # 2 series x 3 Kalshi calls; Coinbase's 2 leave none
+
+
+# ── the log is read once per process, then only what was appended ─────────────
+
+class CountingJson:
+    def __init__(self):
+        self.loads_calls = 0
+
+    def loads(self, s, *a, **k):
+        self.loads_calls += 1
+        return json.loads(s, *a, **k)
+
+    def __getattr__(self, name):
+        return getattr(json, name)
+
+
+def old_history(n):
+    """n settled markets and their observations, as the collector logs them (book too)."""
+    rows = []
+    for i in range(n):
+        tk = f"KXBTC15M-OLD{i}-15"
+        rows.append({"t": "obs", "ts": "2026-10-01T00:00:00+00:00", "series": "KXBTC15M",
+                     "ticker": tk, "mins_left": 1.0, "yes_ask": 0.85, "no_ask": 0.17,
+                     "spot": 1.0, "book": {"orderbook_fp": {"yes_dollars": [["0.8", "9"]]}}})
+        rows.append({"t": "settle", "ts": "2026-10-01T00:16:00+00:00", "series": "KXBTC15M",
+                     "ticker": tk, "result": "yes" if i % 3 else "no"})
+    return rows
+
+
+def full_scan(path):
+    """What the old per-cycle read computed: every settle ticker in the whole file."""
+    seen = set()
+    for line in path.read_bytes().decode("utf-8", "replace").splitlines():
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(d, dict) and d.get("t") == "settle":
+            seen.add(d.get("ticker"))
+    return seen
+
+
+def test_a_cycle_parses_only_what_was_appended_since_the_last(tmp_path, monkeypatch):
+    """Every cycle re-read and re-parsed the whole log to learn which settlements were
+    already logged: 1.1 s and 300 MB a minute at 97 MB, before the first request."""
+    p = tmp_path / "s0.jsonl"
+    append_lines(p, [json.dumps(r) for r in old_history(3000)])
+    counting = CountingJson()
+    monkeypatch.setattr(s0, "json", counting)
+    collect(p, 0.55, 0)
+    assert counting.loads_calls <= 3000 + 10         # settle lines only, once
+    counting.loads_calls = 0
+    assert collect(p, 0.55, 1, [("KXBTC15M-OLD7-15", "yes")]) == {"obs": 2, "settles": 0}
+    assert counting.loads_calls < 10                 # this cycle's appended rows only
+
+
+def test_the_kept_settle_index_always_equals_a_full_scan(tmp_path):
+    p = tmp_path / "s0.jsonl"
+    append_lines(p, [json.dumps(r) for r in old_history(20)])
+    assert s0._seen_settles(p) == full_scan(p)
+    # another writer (a `once` run by hand): seen from its appended bytes, spaces and all
+    with open(p, "ab") as f:
+        f.write(b'{"t": "settle", "ticker": "BY-HAND-1", "result": "no"}\n')
+    assert "BY-HAND-1" in s0._seen_settles(p) and s0._seen_settles(p) == full_scan(p)
+    # a settle row that lost only its newline is whole: the full read saw it
+    with open(p, "ab") as f:
+        f.write(b'{"t":"settle","ticker":"KXBTC15M-NO-NEWLINE","result":"yes"}')
+    assert s0._seen_settles(p) == full_scan(p)
+    assert collect(p, 0.55, 0, [("KXBTC15M-NO-NEWLINE", "yes")])["settles"] == 0
+    assert collect(p, 0.55, 1, [("KXBTC15M-NEW-15", "no")])["settles"] == 1
+    assert s0._seen_settles(p) == full_scan(p)
+    # rewritten in place, longer (a hand repair): the old position means nothing now
+    text = p.read_text(encoding="utf-8").replace("OLD3-15", "OLD3-15-REPAIRED")
+    with open(p, "r+", encoding="utf-8") as f:
+        f.write(text)
+    assert s0._seen_settles(p) == full_scan(p)
+    # shrunk, then replaced by another file (what the daily rotation does)
+    p.write_bytes(b"".join(p.read_bytes().splitlines(keepends=True)[:7]))
+    assert s0._seen_settles(p) == full_scan(p)
+    other = tmp_path / "other.jsonl"
+    append_lines(other, [json.dumps(r) for r in old_history(2)])
+    os.replace(other, p)
+    assert s0._seen_settles(p) == full_scan(p) == {"KXBTC15M-OLD0-15", "KXBTC15M-OLD1-15"}
+
+
+def test_the_snapshot_and_report_stream_the_log_with_the_same_answer(tmp_path):
+    """The hourly snapshot held every row as a dict (1 GB at 97 MB). The report is now
+    built in one pass over streamed rows, and must equal the in-memory answer."""
+    p = tmp_path / "s0.jsonl"
+    rows = old_history(50)
+    rows.insert(3, {"book": {"x": 1}, "t": "obs", "ticker": "KXBTC15M-OLD1-15",
+                    "mins_left": 5.0, "yes_ask": 0.33, "no_ask": 0.69})   # book first
+    append_lines(p, [json.dumps(r) if i % 2 else json.dumps(r, separators=(",", ":"))
+                     for i, r in enumerate(rows)] + ["not json", '{"t":"obs","book":'])
+    want = s0.build_report(rows)
+    assert s0.build_report(iter(rows)) == want                # any iterable, read once
+    assert s0.build_report(s0.iter_rows(p)) == want
+    assert want["joined"] == 51
+
+
+# ── owner decision E (B): no hourly trend snapshot from the collect loop ──────
+
+def test_the_collect_loop_no_longer_snapshots_but_the_commands_still_work(
+        tmp_path, monkeypatch, capsys):
+    """The hourly snapshot read the whole log every hour (1 GB at 97 MB) to serve a
+    verdict closed on 2026-08-27. The loop no longer writes it; `snapshot`, `trend`
+    and `report` still work on demand."""
+    p, hp = tmp_path / "s0.jsonl", tmp_path / "hist.jsonl"
+    monkeypatch.setattr(s0, "LOG", p)
+    monkeypatch.setattr(s0, "HISTORY", hp)
+    monkeypatch.setattr(s0, "run_cycle", lambda **kw: {"obs": 2, "settles": 0})
+    snaps = []
+    monkeypatch.setattr(s0, "write_snapshot", lambda *a, **k: snaps.append(1))
+    cycles = {"n": 0}
+
+    def sleep(seconds):
+        cycles["n"] += 1
+        if cycles["n"] >= 130:                       # over two hours of cycles
+            raise KeyboardInterrupt
+    monkeypatch.setattr(s0.time, "sleep", sleep)
+    with pytest.raises(KeyboardInterrupt):
+        s0.collect_loop()
+    assert cycles["n"] == 130 and snaps == []
+    monkeypatch.undo()
+    monkeypatch.setattr(s0, "LOG", p)
+    monkeypatch.setattr(s0, "HISTORY", hp)
+    collect(p, 0.55, 0, [("KXBTC15M-26NOV251215-15", "yes")])
+    for cmd, said in (("snapshot", "snapshot appended"), ("trend", "1 snapshots"),
+                      ("report", "stage0 report")):
+        monkeypatch.setattr(sys, "argv", ["stage0_collector.py", cmd])
+        assert s0.main() == 0
+        assert said in capsys.readouterr().out
+
+
+# ── owner decision E (A): the collector rotates its own log once a day ───────
+
+import gzip  # noqa: E402
+
+NOW = datetime(2026, 11, 25, 0, 30, tzinfo=timezone.utc)
+
+
+def dated_log(path, days=40, per_day=3):
+    """Rows over the last `days` days, oldest first, one torn-proof line each."""
+    lines = []
+    for d in range(days, 0, -1):
+        for k in range(per_day):
+            t = NOW - timedelta(days=d, minutes=-7 * k)
+            lines.append(json.dumps({"t": "obs", "ts": t.isoformat(), "series": "KXBTC15M",
+                                     "ticker": f"T{d}-{k}", "spot": 1.0 + d,
+                                     "book": {"x": [1, 2]}}, separators=(",", ":")))
+        lines.append(json.dumps({"t": "settle", "ts": (NOW - timedelta(days=d)).isoformat(),
+                                 "ticker": f"T{d}-0", "result": "yes"}))
+    path.write_bytes(("\n".join(lines) + "\n").encode())
+    return path.read_bytes()
+
+
+def gz_lines(path):
+    with gzip.open(path, "rb") as g:
+        return g.read().splitlines(keepends=True)
+
+
+def test_rotation_moves_old_rows_to_verified_monthly_archives(tmp_path):
+    p = tmp_path / "stage0_crypto.jsonl"
+    before = dated_log(p)
+    r = s0.rotate_log(path=p, now=NOW)
+    arch = tmp_path / "archive"
+    assert r["moved"] == 10 * 4 and r["months"] == ["2026-10"]
+    assert sorted(f.name for f in arch.iterdir()) == ["stage0_crypto-2026-10.jsonl.gz"]
+    old = gz_lines(arch / "stage0_crypto-2026-10.jsonl.gz")
+    assert b"".join(old) + p.read_bytes() == before          # nothing lost or reordered
+    cutoff = NOW - timedelta(days=30)
+    assert all(s0._row_time(ln) < cutoff for ln in old)
+    assert all(s0._row_time(ln) >= cutoff for ln in p.read_bytes().splitlines())
+    assert not list(tmp_path.glob("*tmp*")) and not list(arch.glob("*tmp*"))
+    assert not list(arch.glob("*pending*"))
+    # a day later: one more day moves, as a second gzip member of the same month file
+    later = NOW + timedelta(days=1)
+    assert s0.rotate_log(path=p, now=later)["moved"] == 4
+    assert b"".join(gz_lines(arch / "stage0_crypto-2026-10.jsonl.gz")) + p.read_bytes() \
+        == before
+    assert s0.rotate_log(path=p, now=later) == {"moved": 0}
+    # the full history, reassembled for research tools (STAGE0_LOG=out)
+    out = tmp_path / "full.jsonl"
+    assert s0.reassemble(out, path=p) == before.count(b"\n")
+    assert out.read_bytes() == before
+
+
+def test_rotation_splits_months_and_never_moves_a_torn_tail_or_strands_undated_lines(
+        tmp_path):
+    p = tmp_path / "s.jsonl"
+    rows = [b'{"t":"obs","ts":"2026-09-30T23:59:00+00:00","x":1}\n',
+            b"\xff\xfe junk from another writer\n",            # undated: with the next row
+            b'{"t":"obs","ts":"2026-10-01T00:00:30+00:00","x":2}\n',
+            b'{"t":"obs","ts":"2026-11-24T00:00:00+00:00","x":3}\n',
+            b'{"t":"obs","ts":"2026-08-01T00:00:00+00:00","x":4}\n',  # out of order: stays
+            b'{"t":"obs","ts":"2026-11-24T00:01']                    # torn tail
+    p.write_bytes(b"".join(rows))
+    r = s0.rotate_log(path=p, now=NOW)
+    assert r == {"moved": 3, "months": ["2026-09", "2026-10"]}
+    arch = tmp_path / "archive"
+    assert gz_lines(arch / "s-2026-09.jsonl.gz") == rows[:1]
+    assert gz_lines(arch / "s-2026-10.jsonl.gz") == rows[1:3]
+    assert p.read_bytes() == b"".join(rows[3:])
+    p.write_bytes(b'{"t":"obs","ts":"2026-01-01T00:00:00+00:00"}')    # only a torn line
+    assert s0.rotate_log(path=p, now=NOW) == {"moved": 0}
+
+
+def test_a_refused_replace_leaves_the_log_untouched_and_finishes_exactly_once(
+        tmp_path, monkeypatch):
+    """Windows cannot replace a file another process has open (the trader, healthcheck,
+    news agent and dashboards all read this one). The attempt must leave the original
+    as it was, keep what is already archived, and the retry must not archive twice."""
+    p = tmp_path / "stage0_crypto.jsonl"
+    before = dated_log(p)
+    real = os.replace
+
+    def refuse_log(src, dst):
+        if Path(dst) == p:
+            raise PermissionError(13, "The process cannot access the file")
+        return real(src, dst)
+    monkeypatch.setattr(s0.os, "replace", refuse_log)
+    with pytest.raises(PermissionError):
+        s0.rotate_log(path=p, now=NOW)
+    assert p.read_bytes() == before                           # untouched
+    arch = tmp_path / "archive"
+    assert len(gz_lines(arch / "stage0_crypto-2026-10.jsonl.gz")) == 40
+    assert (arch / "stage0_crypto.rotation-pending.json").exists()
+    assert not list(tmp_path.glob("*tmp*"))
+    # the collector keeps appending meanwhile; the retry finishes the same rotation
+    with open(p, "ab") as f:
+        f.write(b'{"t":"obs","ts":"2026-11-25T00:31:00+00:00"}\n')
+    monkeypatch.setattr(s0.os, "replace", real)
+    assert s0.rotate_log(path=p, now=NOW + timedelta(minutes=1))["moved"] == 40
+    assert len(gz_lines(arch / "stage0_crypto-2026-10.jsonl.gz")) == 40   # not 80
+    out = tmp_path / "full.jsonl"
+    s0.reassemble(out, path=p)
+    assert out.read_bytes() == before + b'{"t":"obs","ts":"2026-11-25T00:31:00+00:00"}\n'
+    assert not (arch / "stage0_crypto.rotation-pending.json").exists()
+
+
+def test_a_refused_archive_replace_changes_nothing(tmp_path, monkeypatch):
+    p = tmp_path / "stage0_crypto.jsonl"
+    before = dated_log(p)
+    real = os.replace
+
+    def refuse_gz(src, dst):
+        if str(dst).endswith(".gz"):
+            raise PermissionError(13, "in use")
+        return real(src, dst)
+    monkeypatch.setattr(s0.os, "replace", refuse_gz)
+    with pytest.raises(PermissionError):
+        s0.rotate_log(path=p, now=NOW)
+    assert p.read_bytes() == before
+    assert not list((tmp_path / "archive").glob("*.gz*"))
+    monkeypatch.setattr(s0.os, "replace", real)
+    assert s0.rotate_log(path=p, now=NOW)["moved"] == 40
+    assert len(gz_lines(tmp_path / "archive" / "stage0_crypto-2026-10.jsonl.gz")) == 40
+
+
+def test_an_archive_that_does_not_verify_is_never_installed(tmp_path, monkeypatch):
+    p = tmp_path / "stage0_crypto.jsonl"
+    before = dated_log(p)
+    real = s0._prefix_lines_by_month
+
+    def drops_a_line(log, n):
+        lines = list(real(log, n))
+        return iter(lines[:-1])
+    monkeypatch.setattr(s0, "_prefix_lines_by_month", drops_a_line)
+    with pytest.raises(RuntimeError, match="did not verify"):
+        s0.rotate_log(path=p, now=NOW)
+    assert p.read_bytes() == before
+    assert not list((tmp_path / "archive").glob("*.gz*"))
+
+
+def test_the_loop_rotates_once_a_day_and_retries_a_refusal_every_cycle(tmp_path,
+                                                                        monkeypatch,
+                                                                        capsys):
+    calls = []
+    outcome = {"raise": None}
+
+    def fake_rotate(path=None, archive=None, now=None):
+        calls.append(now)
+        if outcome["raise"]:
+            raise outcome["raise"]
+        return {"moved": 0}
+    monkeypatch.setattr(s0, "rotate_log", fake_rotate)
+    monkeypatch.setattr(s0, "LOG", tmp_path / "s.jsonl")
+    rot = s0._Rotation()
+    for m in range(5):
+        rot.maybe(now=NOW + timedelta(minutes=m))
+    assert len(calls) == 1                                    # once that day
+    rot.maybe(now=NOW + timedelta(days=1))
+    assert len(calls) == 2                                    # and again the next
+    outcome["raise"] = PermissionError(13, "in use")
+    for m in range(3):
+        assert rot.maybe(now=NOW + timedelta(days=2, minutes=m)) == {"retry": True}
+    assert len(calls) == 5                                    # every cycle until it goes
+    outcome["raise"] = RuntimeError("disk full")
+    rot.maybe(now=NOW + timedelta(days=2, minutes=4))
+    rot.maybe(now=NOW + timedelta(days=2, minutes=5))
+    assert len(calls) == 6                                    # anything else: tomorrow
+    assert "rotation failed" in capsys.readouterr().out
+
+
+def test_the_collect_loop_rotates_after_each_cycle(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(s0, "run_cycle", lambda **kw: {"obs": 0, "settles": 0})
+    monkeypatch.setattr(s0._Rotation, "maybe", lambda self, **kw: seen.append(1))
+
+    def sleep(seconds):
+        if len(seen) >= 3:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(s0.time, "sleep", sleep)
+    with pytest.raises(KeyboardInterrupt):
+        s0.collect_loop()
+    assert len(seen) == 3
+
+
+def test_after_rotation_the_settled_index_still_knows_every_recent_settle(tmp_path):
+    """The replaced file restarts the index from the 30 days that are left - all a
+    sweep can return (200 markets = 50 hours) - so no settle row is written twice."""
+    p = tmp_path / "s0.jsonl"
+    dated_log(p)
+    known = s0._seen_settles(p)
+    assert "T1-0" in known and "T35-0" in known
+    s0.rotate_log(path=p, now=NOW)
+    after = s0._seen_settles(p)
+    assert "T1-0" in after and "T35-0" not in after
+    assert after == full_scan(p)
+
+
+def test_archives_and_rotation_temp_files_are_git_ignored():
+    names = ["data/archive/stage0_crypto-2026-10.jsonl.gz",
+             "data/archive/stage0_crypto-2026-10.jsonl.gz.tmp",
+             "data/archive/stage0_crypto.rotation-pending.json",
+             "data/stage0_crypto.rotate-tmp.jsonl"]
+    r = subprocess.run(["git", "check-ignore", *names], cwd=ROOT, capture_output=True,
+                       text=True)
+    if r.returncode == 128:
+        pytest.skip("not a git checkout")
+    assert sorted(r.stdout.split()) == sorted(names), r.stdout

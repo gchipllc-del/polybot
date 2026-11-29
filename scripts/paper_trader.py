@@ -22,6 +22,7 @@ order path stays closed until an out-of-sample rule earns it.
   py scripts/paper_trader.py cycle      # one pass (open + settle)
   py scripts/paper_trader.py run        # loop every 60s
   py scripts/paper_trader.py report
+  py scripts/paper_trader.py lookup TICKER   # what the stranded-settle lookup sees
   py scripts/paper_trader.py selftest
 
 `run` and `cycle` are single-instance: while one is alive a second prints "not starting"
@@ -44,7 +45,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from lib.jsonl_io import append_lines  # noqa: E402 - needs ROOT on sys.path
+from lib.fair_value import FV_VERSION  # noqa: E402 - needs ROOT on sys.path
+from lib.jsonl_io import append_lines  # noqa: E402
 from lib.single_instance import AlreadyRunning, hold  # noqa: E402
 
 LEDGER = Path(os.environ.get("PAPER_CRYPTO_LEDGER")
@@ -77,34 +79,105 @@ MAX_PER_WINDOW = 1
 # parser fixed, unfillable quotes are refused again ("no_depth"), so the v4 record
 # answers the fill-realism question the v2 record structurally could not. This is a
 # REALISM change, not an edge change: no rule, band, or threshold moved.
-STRATEGY_VERSION = 4
+# 2026-11-25 STRANDED SETTLEMENT (strategy v5; owner decision B, approved 2026-11-25).
+# The settle step only saw the newest 200 settled markets per series (about 50 hours),
+# so after a longer outage the positions open at the stop were never offered a result:
+# never scored, and holding MAX_CONCURRENT slots for good (at 8, the trader opened
+# nothing, indefinitely). Now each open position the sweep did not cover, whose window
+# closed more than STRANDED_LOOKUP_AFTER_MIN ago, is settled from a direct lookup of
+# its own market. That changes the record: those positions close with their true
+# results (the close row carries "via": "market_lookup") and the freed slots change
+# which later entries are taken - so entries from this code carry v=5.
+STRATEGY_VERSION = 5
 CYCLE_S = 60
 START_BANKROLL = 500.0     # paper only, for a readable equity number
 # A 15-minute market has its result within minutes of its close. A position still open
 # an hour past it is not waiting, it is STRANDED: the settle step only sees the newest
 # 200 settled markets per series (about 50 hours), so after a longer outage the result
 # is never offered again, and the position holds one of the MAX_CONCURRENT slots for
-# good. The heartbeat counts them so the watchdog can say so; settling them is a
-# separate, owner-approved change (it alters which later entries are taken).
+# good. The heartbeat counts them so the watchdog can say so. Since v5 they are settled
+# by a direct lookup of their market (STRANDED_LOOKUP_AFTER_MIN below), so a position
+# counted here is one Kalshi has not given a yes/no result for even when asked directly.
 OVERDUE_AFTER_H = 1.0
+# A position the settled sweep did not cover, whose window closed more than this long
+# ago, is looked up directly (GET /markets/{ticker}, public - the request the sleeve
+# trader already makes on the host). In normal running the sweep has settled it within
+# a couple of minutes, so this is for what the sweep can no longer reach.
+STRANDED_LOOKUP_AFTER_MIN = 10
+# A lookup that settles nothing (failed, not yet settled, or a result that is neither
+# yes nor no) is retried after 1, 2, 4 ... minutes, at most once an hour per market -
+# never every minute for good, which is what a market past Kalshi's historical cutoff
+# would otherwise cost.
+STRANDED_RETRY_MAX_MIN = 60
+# The settled sweep runs only once some position is within this of its window's close
+# (the close worked out from its entry row). Entries are stamped after the cycle's
+# clock reading, by up to that cycle's own duration, so the lead keeps the sweep from
+# starting later than a result could appear. Saves the requests, changes no row.
+SWEEP_LEAD_S = 300
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# The Hermes overlay is RETIRED (owner decision E, approved 2026-11-25): its daily job
+# is no longer registered and the trader no longer consults hermes for rules. One case
+# is kept exactly as it was, because all rules share MAX_CONCURRENT and dropping an
+# active rule would change which frozen-rule entries are taken: if the overlay file
+# (the one `hermes.py apply` writes) holds active rules when the trader starts, they
+# keep trading - re-read every cycle as before, so `hermes.py retire` still takes them
+# out - with one loud warning per start and `overlay_rules` in the heartbeat. With no
+# file, or no active rule in it at start, the overlay is never read again.
+HERMES_OVERLAY = Path(os.environ.get("HERMES_OVERLAY")
+                      or (ROOT / "config" / "hermes_rules.json"))
+_OVERLAY_KEYS = ("name", "band", "side", "lo", "hi")
+_OVERLAY: dict = {"decided": False, "active": False}
+
+
+def _overlay_rules(path: Path) -> list[dict]:
+    """The overlay file's active rules, read as hermes read it: a JSON list, anything
+    unreadable is no rules; each rule needs name/band/side/lo/hi."""
+    try:
+        if not path.exists():
+            return []
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [r for r in data if isinstance(r, dict) and all(k in r for k in _OVERLAY_KEYS)]
+
+
+def _overlay_count(rules) -> int | None:
+    """How many of this cycle's rules are not frozen ones (Hermes overlay), for the
+    heartbeat; None if it cannot be told."""
+    try:
+        import shadow_book as sb
+        frozen = {r["name"] for r in sb.RULES}
+        return sum(1 for r in rules if r.get("name") not in frozen)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _rules():
-    """Frozen pre-registered rules + any ACTIVE Hermes overlay rules. The frozen set is
-    never modified (it is the permanent control group); Hermes rules were validated by
-    train/holdout/CI gates, applied explicitly, and trade as v3 under their own names so
-    their forward record stays separable and they can be retired individually."""
+    """Frozen pre-registered rules, plus - only if the overlay held active rules when
+    this process started - those Hermes overlay rules (see HERMES_OVERLAY above). The
+    frozen set is never modified (it is the permanent control group); overlay rules
+    trade as v3 under their own names so their record stays separable."""
     import shadow_book as sb
     rules = list(sb.RULES)
     try:
-        import hermes
-        for r in hermes.active_rules():
-            if all(k in r for k in ("name", "band", "side", "lo", "hi")):
-                rules.append(r)
+        if not _OVERLAY["decided"]:
+            found = _overlay_rules(HERMES_OVERLAY)
+            _OVERLAY.update(decided=True, active=bool(found))
+            if found:
+                print(f"[WARN] {len(found)} Hermes overlay rule(s) active in "
+                      f"{HERMES_OVERLAY}: "
+                      f"{', '.join(str(r['name']) for r in found)} - still traded, sharing "
+                      f"the {MAX_CONCURRENT}-position cap. Hermes is retired; retire them "
+                      f"with `py scripts/hermes.py retire <name>` (they stop at once).")
+        if _OVERLAY["active"]:
+            rules += _overlay_rules(HERMES_OVERLAY)
     except Exception:  # noqa: BLE001
         pass          # a broken overlay must never stop the frozen rules from trading
     return rules, sb.BANDS, sb.kalshi_taker_fee
@@ -195,10 +268,125 @@ def open_positions(rows: list[dict]) -> dict:
     return opened
 
 
+# ── the ledger, read once per process ───────────────────────────────────────
+
+class _LedgerView:
+    """What a cycle needs from the ledger: the open positions, the (ticker, rule) keys
+    ever closed, and the positions already taken per (window, rule). The same answers
+    open_positions() and the old per-cycle scans gave over the whole file."""
+    __slots__ = ("live", "closed", "per_window")
+
+    def __init__(self, live: dict, closed: set, per_window: dict):
+        self.live, self.closed, self.per_window = live, closed, per_window
+
+    def fold(self, d) -> None:
+        """One ledger row, in file order. A key closed at ANY point is never open again
+        (open_positions pops every closed key, whatever the order of the rows)."""
+        if not isinstance(d, dict) or "ticker" not in d or "rule" not in d:
+            return
+        t = d.get("t")
+        if t not in ("open", "close"):
+            return
+        key = (d["ticker"], d["rule"])
+        if key not in self.live and key not in self.closed:
+            w = (_window_of(key[0]), key[1])
+            self.per_window[w] = self.per_window.get(w, 0) + 1
+        if t == "open":
+            if key not in self.closed:
+                self.live[key] = d          # a later open of the same key wins, in place
+        else:
+            self.closed.add(key)
+            self.live.pop(key, None)
+
+    def copy(self) -> "_LedgerView":
+        return _LedgerView(dict(self.live), set(self.closed), dict(self.per_window))
+
+
+class _LedgerState:
+    """The ledger read ONCE per process and then only what was appended since.
+
+    Each cycle used to parse the whole file twice and walk it three more times - 1.2 s
+    and 0.3 GB a minute at 73,600 rows, growing with every bet, all of it between the
+    clock reading and the first quote request. This keeps exactly what those scans
+    produced and folds in only the new rows.
+
+    This state is what stops a market being entered twice, so it is rebuilt from the
+    top whenever the file is not simply longer than last time: shrunk, replaced, or
+    rewritten in place (the bytes just before where we stopped reading are checked
+    every cycle - a hand repair moves them). Only complete lines are folded; a last
+    line without its newline (a torn write) is still read, as the old full parse read
+    it, but only into this cycle's copy, never into the kept state."""
+
+    MARK = 256
+
+    def __init__(self, path: Path):
+        from lib.jsonl_io import Follower
+        self.path = Path(path)
+        self._f = Follower(self.path)
+        self._mark = b""
+        self.view = _LedgerView({}, set(), {})
+
+    def _read_at(self, start: int, n: int) -> bytes | None:
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(start)
+                return f.read(n)
+        except OSError:
+            return None
+
+    def refresh(self) -> _LedgerView:
+        off = self._f.offset
+        if off and self._mark and self._read_at(off - len(self._mark),
+                                                len(self._mark)) != self._mark:
+            self._f.rewind()                   # rewritten in place: start again
+        restarted, lines = self._f.poll()
+        if restarted:
+            self.view = _LedgerView({}, set(), {})
+        for line in lines:
+            try:
+                self.view.fold(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+        off = self._f.offset
+        self._mark = (self._read_at(max(0, off - self.MARK), min(off, self.MARK)) or b""
+                      if off else b"")
+        # a torn last line: the old full parse read it if it happened to be whole JSON
+        try:
+            size = os.path.getsize(self.path)
+        except OSError:
+            size = off
+        if size > off:
+            tail = self._read_at(off, min(size - off, 1 << 20)) or b""
+            try:
+                d = json.loads(tail.decode("utf-8", "replace"))
+            except json.JSONDecodeError:
+                d = None
+            if isinstance(d, dict):
+                view = self.view.copy()
+                view.fold(d)
+                return view
+        return self.view
+
+
+_LEDGERS: dict[str, _LedgerState] = {}
+
+
+def _ledger(path: Path) -> _LedgerView:
+    """This process's view of the ledger at `path`, brought up to date."""
+    key = os.path.abspath(str(path))
+    st = _LEDGERS.get(key)
+    if st is None:
+        st = _LEDGERS[key] = _LedgerState(Path(path))
+    return st.refresh()
+
+
 def evaluate_market(m: dict, mins_left: float, rules, bands, fee_fn,
-                    depth_fn=None, edge_fn=None) -> list[dict]:
+                    depth_fn=None, edge_fn=None, held=None) -> list[dict]:
     """Which frozen rules fire on this market right now? Returns candidate entries.
-    Pure: caller supplies market dict, remaining minutes, and an optional depth lookup."""
+    Pure: caller supplies market dict, remaining minutes, and an optional depth lookup.
+    held(ticker, rule_name) -> True leaves that rule out for this market: the caller
+    already holds (or has closed) it and would drop the entry unread, so its order-book
+    lookup - 60% of them in a simulated day - was a signed request for nothing."""
     band = None
     for name, (lo, hi) in bands.items():
         if lo <= mins_left < hi:
@@ -225,6 +413,8 @@ def evaluate_market(m: dict, mins_left: float, rules, bands, fee_fn,
         side, ask = fav if rule["side"] == "favorite" else lng
         if not (rule["lo"] <= ask < rule["hi"]):
             continue
+        if held is not None and held(m.get("ticker"), rule["name"]):
+            continue
         depth = depth_fn(m.get("ticker"), side, ask) if depth_fn else None
         fv_edge = edge_fn(side, ask, m) if edge_fn else None
         entry = {
@@ -234,12 +424,72 @@ def evaluate_market(m: dict, mins_left: float, rules, bands, fee_fn,
             "fee": fee_fn(ask, CONTRACTS), "mins_left": round(mins_left, 2),
             "strike": m.get("strike"), "spot": m.get("spot"), "depth": depth,
             "fv_edge": (round(fv_edge, 4) if fv_edge is not None else None),
+            "fv_v": FV_VERSION,          # v2: returns spaced 30-180 s only (owner D)
             "v": rule.get("v", STRATEGY_VERSION),   # Hermes rules stamp their own v
         }
         if depth is not None and depth < CONTRACTS:
             entry["skipped"] = "no_depth"
         out.append(entry)
     return out
+
+
+_STRANDED_RETRY: dict[str, tuple] = {}   # ticker -> (not before, failures so far)
+
+
+def lookup_result(ticker: str, get) -> tuple:
+    """(result, where) for one market straight from Kalshi: the public market endpoint
+    first; if that request fails (Kalshi serves markets settled before its 'historical
+    cutoff' only from /historical/markets), the historical one. result is Kalshi's own
+    field as given ('' while unsettled), or None when neither request answered. Every
+    request goes through `get`, so a failure is counted with the cycle's others; none
+    can raise out of here."""
+    import stage0_collector as s0
+    for where, url in (("live", f"{s0.KALSHI}/markets/{ticker}"),
+                       ("historical", f"{s0.KALSHI}/historical/markets/{ticker}")):
+        try:
+            d = get(url)
+        except Exception:  # noqa: BLE001 - counted by the caller's get; try the next
+            continue
+        try:
+            m = d.get("market", d) or {}
+            return m.get("result"), where
+        except Exception:  # noqa: BLE001 - an answer of an unexpected shape
+            return None, where
+    return None, None
+
+
+def _settle_stranded(holding: dict, covered: dict, at: datetime, get) -> tuple:
+    """Direct lookups for the positions the sweep could not settle: open, not in its
+    results, window closed more than STRANDED_LOOKUP_AFTER_MIN before `at`. At most one
+    lookup per market (rules sharing a market share it), each in its own try, and a
+    market that settles nothing waits longer each time (_STRANDED_RETRY).
+    Returns ({ticker: 'yes'|'no'}, {ticker: other result}) - the second needs an owner
+    rule and stays open."""
+    found, odd, tried = {}, {}, set()
+    for (ticker, _rule), pos in holding.items():
+        if ticker in covered or ticker in tried:
+            continue
+        close = _window_close(pos)
+        if close is None or at < close + timedelta(minutes=STRANDED_LOOKUP_AFTER_MIN):
+            continue
+        wait = _STRANDED_RETRY.get(ticker)
+        if wait is not None and at < wait[0]:
+            continue
+        tried.add(ticker)
+        try:
+            res, _where = lookup_result(ticker, get)
+        except Exception:  # noqa: BLE001 - one market must never fail the cycle
+            res = None
+        if res in ("yes", "no"):
+            found[ticker] = res
+            _STRANDED_RETRY.pop(ticker, None)
+            continue
+        if res:
+            odd[ticker] = str(res)[:40]
+        fails = (wait[1] if wait else 0) + 1
+        delay = min(2 ** (fails - 1), STRANDED_RETRY_MAX_MIN)
+        _STRANDED_RETRY[ticker] = (at + timedelta(minutes=delay), fails)
+    return found, odd
 
 
 def _window_close(pos: dict) -> datetime | None:
@@ -252,6 +502,14 @@ def _window_close(pos: dict) -> datetime | None:
         return ts + timedelta(minutes=float(pos["mins_left"]))
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
+
+
+def _sweep_due(pos: dict, at: datetime) -> bool:
+    """Could this position's market have a settlement result at `at`? Yes from
+    SWEEP_LEAD_S before its window's close on; a row whose close cannot be worked out
+    always counts (unknown is swept, as every position was before)."""
+    close = _window_close(pos)
+    return close is None or at >= close - timedelta(seconds=SWEEP_LEAD_S)
 
 
 def overdue_positions(live: dict, now: datetime) -> dict:
@@ -275,8 +533,13 @@ def overdue_positions(live: dict, now: datetime) -> dict:
 
 def settle_positions(rows: list[dict], results: dict) -> list[dict]:
     """Close any open position whose market has a settlement result."""
+    return _settle_open(open_positions(rows), results)
+
+
+def _settle_open(live: dict, results: dict) -> list[dict]:
+    """settle_positions over an already-built (ticker, rule) -> open row map."""
     closes = []
-    for (ticker, rule), pos in open_positions(rows).items():
+    for (ticker, rule), pos in live.items():
         res = results.get(ticker)
         if res is None:
             continue
@@ -324,11 +587,11 @@ def _depth_fetcher(on_error=None):
 
 def _edge_fetcher(series: str, stage0_log: Path):
     """fn(side, ask, market) -> fair-value edge, or None when spot history is too thin.
-    Volatility is measured once per series per cycle, not per market."""
+    Volatility is measured once per series per cycle, not per market, from one-minute
+    returns only (fv v2: a jump across a collector gap is not a one-minute return)."""
     try:
-        from lib.fair_value import spot_series, sigma_from_spots, edge_for
-        spots = spot_series(stage0_log, series)
-        sigma = sigma_from_spots(spots)
+        from lib.fair_value import spot_points, sigma_from_points, edge_for
+        sigma = sigma_from_points(spot_points(stage0_log, series))
         if sigma is None:
             return None
 
@@ -362,6 +625,7 @@ def run_cycle(get=None, now=None, path: Path | None = None, depth_fn=None,
     import stage0_collector as s0
     t_start = time.monotonic()
     rules, bands, fee_fn = _rules()
+    overlay_n = _overlay_count(rules)
     p = path or LEDGER
     raw_get = get or s0._get
     now = now or datetime.now(timezone.utc)
@@ -387,16 +651,23 @@ def run_cycle(get=None, now=None, path: Path | None = None, depth_fn=None,
         depth_fn = _depth_fetcher(on_error=errs.append)
     regime = (regime_fn or _regime_now)()
 
-    rows = _load(p)
-    live = open_positions(rows)
-    seen_closed = {(r["ticker"], r["rule"]) for r in rows if r.get("t") == "close"}
+    # The ledger as it stands: read once per process, then only what was appended
+    # (_LedgerState). Same open positions, closed keys and per-window counts as a full
+    # parse; they are only read here, and this cycle's own additions are kept apart.
+    book = _ledger(p)
+    live, seen_closed = book.live, book.closed
     new_rows, opened, skipped, ungated = [], 0, {}, 0
     added: set = set()
     # Windows already carrying a position for a rule — counted from the ledger so the
     # per-window cap survives restarts and spans cycles, not just this pass.
-    per_window: dict[tuple, int] = {}
-    for (tk, rule) in list(live) + list(seen_closed):
-        per_window[(_window_of(tk), rule)] = per_window.get((_window_of(tk), rule), 0) + 1
+    per_window: dict[tuple, int] = {}          # this cycle's entries, on top of the book
+
+    def taken(w):
+        return book.per_window.get(w, 0) + per_window.get(w, 0)
+
+    def held(ticker, rule_name):          # pass 2 drops these before reading them
+        key = (ticker, rule_name)
+        return key in live or key in seen_closed
 
     # PASS 1: gather every candidate. Nothing is committed here, because choosing the
     # best strike in a window requires seeing all of that window's strikes first.
@@ -422,7 +693,8 @@ def run_cycle(get=None, now=None, path: Path | None = None, depth_fn=None,
                   "strike": m.get("floor_strike"), "spot": spot, "mins_left": mins,
                   "yes_ask": s0._dollars(m, "yes_ask"), "no_ask": s0._dollars(m, "no_ask")}
             candidates.extend(
-                evaluate_market(md, mins, rules, bands, fee_fn, depth_fn, edge_fn))
+                evaluate_market(md, mins, rules, bands, fee_fn, depth_fn, edge_fn,
+                                held=held))
 
     # PASS 2: per (window, rule), keep only the most mispriced strike(s). Ranking is by
     # the volatility model's edge — a measurement, not a fitted preference. Candidates
@@ -437,7 +709,7 @@ def run_cycle(get=None, now=None, path: Path | None = None, depth_fn=None,
 
     for (window, rule), group in grouped.items():
         group.sort(key=rank_key)
-        room = MAX_PER_WINDOW - per_window.get((window, rule), 0)
+        room = MAX_PER_WINDOW - taken((window, rule))
         for entry in group:
             key = (entry["ticker"], entry["rule"])
             # `live` is the ledger at cycle start; `added` catches the same
@@ -470,31 +742,62 @@ def run_cycle(get=None, now=None, path: Path | None = None, depth_fn=None,
                 ungated += 1
 
     # settle
+    holding = dict(live)                         # = open_positions(ledger + new rows)
+    for e in new_rows:
+        holding[(e["ticker"], e["rule"])] = e
     results = {}
-    for series in s0.SERIES:
-        try:
-            for m in s0.fetch_settled(series, get=get):
-                if m.get("result") in ("yes", "no"):
-                    results[m.get("ticker")] = m["result"]
-        except Exception as e:  # noqa: BLE001
-            print(f"[warn] settle sweep failed {series}: {e}")
-    closes = settle_positions(rows + new_rows, results)
+    # Sweep only while a position could have a result. No market settles before its
+    # window closes, so with nothing at or near its close the sweep can only return
+    # results for positions we do not hold (2,880 sweeps a day, 380 needed).
+    # `now + elapsed` is this moment on the cycle's clock; the lead covers an entry
+    # stamped late in a slow cycle, so the first sweep that can see a result still runs.
+    at = now + timedelta(seconds=time.monotonic() - t_clock)
+    if any(_sweep_due(pos, at) for pos in holding.values()):
+        for series in s0.SERIES:
+            try:
+                for m in s0.fetch_settled(series, get=get):
+                    if m.get("result") in ("yes", "no"):
+                        results[m.get("ticker")] = m["result"]
+            except Exception as e:  # noqa: BLE001
+                print(f"[warn] settle sweep failed {series}: {e}")
+    # positions the sweep cannot reach any more (owner decision B, strategy v5)
+    try:
+        direct, unresolved = _settle_stranded(
+            holding, results, now + timedelta(seconds=time.monotonic() - t_clock), get)
+    except Exception as e:  # noqa: BLE001 - never worse than not looking
+        print(f"[warn] stranded lookup failed: {e}")
+        direct, unresolved = {}, {}
+    closes = _settle_open(holding, {**results, **direct})
+    stranded_settled = 0
+    for c in closes:
+        if c["ticker"] in direct:
+            c["via"] = "market_lookup"          # settled outside the sweep: marked
+            c["v"] = STRATEGY_VERSION
+            stranded_settled += 1
     new_rows.extend(closes)
     _append(new_rows, p)
-    still_open = open_positions(_load(p))        # the ledger as it now stands on disk
+    still_open = _ledger(p).live                 # the ledger as it now stands on disk
     summary = {"opened": opened, "closed": len(closes), "skipped": skipped,
                "ungated": ungated, "regime": regime["regime"],
                "open_now": len(still_open),
                "errors": len(errs), "last_error": errs[-1] if errs else None,
                "clock_skew_s": _clock_skew(s0, t_start), "quote_lag_s": quote_lag,
                "overdue": _overdue(still_open, now),
+               "stranded_settled": stranded_settled, "unresolved": unresolved,
+               "overlay_rules": overlay_n,
                "took_s": round(time.monotonic() - t_start, 3)}
     if heartbeat is not None:           # after the ledger, and never able to fail a cycle
         hb = {"ts": _utc_iso(now), "took_s": summary["took_s"],
               "opened": opened, "closed": len(closes), "open_now": summary["open_now"],
               "skipped": skipped, "ungated": ungated,
               "errors": summary["errors"], "last_error": summary["last_error"],
-              "clock_skew_s": summary["clock_skew_s"], "quote_lag_s": quote_lag}
+              "clock_skew_s": summary["clock_skew_s"], "quote_lag_s": quote_lag,
+              "stranded_settled": stranded_settled,
+              "strategy_version": STRATEGY_VERSION}
+        if overlay_n is not None:
+            hb["overlay_rules"] = overlay_n
+        if unresolved:                      # a result that is neither yes nor no
+            hb["unresolved"] = unresolved
         if summary["overdue"] is not None:   # readers take a missing key as "unknown";
             hb["overdue"] = summary["overdue"]   # a null block would only trip them up
         _write_heartbeat(heartbeat, hb)
@@ -513,8 +816,12 @@ def run_loop() -> int:
             er = f" ERRORS={c['errors']}" if c.get("errors") else ""
             n_od = (c.get("overdue") or {}).get("n")
             od = f" OVERDUE={n_od}" if n_od else ""
+            ss = (f" STRANDED_SETTLED={c['stranded_settled']}"
+                  if c.get("stranded_settled") else "")
+            un = f" UNRESOLVED={len(c['unresolved'])}" if c.get("unresolved") else ""
             print(f"[{_now_iso()}] opened={c['opened']} closed={c['closed']} "
-                  f"open_now={c['open_now']} regime={c.get('regime')} {sk}{ug}{er}{od}")
+                  f"open_now={c['open_now']} regime={c.get('regime')} "
+                  f"{sk}{ug}{er}{ss}{un}{od}")
         except KeyboardInterrupt:
             raise
         except Exception as e:  # noqa: BLE001
@@ -707,9 +1014,31 @@ def _selftest() -> int:
                  "ticker": "KXBTC15M-NEW-1", "rule": "H1_settlement_lag", "mins_left": 1.0}}
     od = overdue_positions(stranded, now)
     assert od == {"n": 1, "oldest": "KXBTC15M-OLD-1", "oldest_h": 66.0}, od
+    # v5: a stranded position is settled from its own market (owner decision B) - only
+    # the one past its close, with the close marked as made outside the sweep
+    def lookup_get(url, params=None):
+        if url.endswith("/markets/KXBTC15M-OLD-1"):
+            return {"market": {"ticker": "KXBTC15M-OLD-1", "result": "yes"}}
+        return fake_get(url, params)
+    with tempfile.TemporaryDirectory() as td:
+        ps = Path(td) / "stranded.jsonl"
+        _append([dict(v, side="yes", price=0.85, contracts=1, fee=0.01)
+                 for v in stranded.values()], ps)
+        saved = dict(_STRANDED_RETRY)
+        try:
+            cs = run_cycle(get=lookup_get, now=now, path=ps,
+                           depth_fn=lambda t, s, pr: 100)
+        finally:
+            _STRANDED_RETRY.clear()
+            _STRANDED_RETRY.update(saved)
+        assert cs["stranded_settled"] == 1, cs
+        cl = [r for r in _load(ps) if r.get("t") == "close"]
+        assert [(r["ticker"], r["via"], r["v"]) for r in cl] == [
+            ("KXBTC15M-OLD-1", "market_lookup", STRATEGY_VERSION)], cl
 
     # every request failing must not look like a quiet market: the cycle completes,
-    # writes no row, and its status file says how many requests failed and why
+    # writes no row, and its status file says how many requests failed and why (2
+    # market lists; no settled sweep, since no position is anywhere near its close)
     def dead_get(url, params=None):
         raise ConnectionError("exchange unreachable")
 
@@ -720,9 +1049,9 @@ def _selftest() -> int:
         with contextlib.redirect_stdout(io.StringIO()):     # the [warn] lines it prints
             cd = run_cycle(get=dead_get, now=now, path=pd_,
                            depth_fn=lambda t, s, pr: 100, heartbeat=hbd)
-        assert cd["opened"] == 0 and cd["errors"] == 4 and not pd_.exists(), cd
+        assert cd["opened"] == 0 and cd["errors"] == 2 and not pd_.exists(), cd
         hb = json.loads(hbd.read_text(encoding="utf-8"))
-        assert hb["errors"] == 4 and "exchange unreachable" in hb["last_error"], hb
+        assert hb["errors"] == 2 and "exchange unreachable" in hb["last_error"], hb
         assert hb["quote_lag_s"] == {} and hb["clock_skew_s"] is None, hb   # unknown
     # PER-WINDOW CAP: 6 strikes in ONE window must collapse to MAX_PER_WINDOW per rule,
     # and the survivor must be the one the volatility model ranked most mispriced.
@@ -806,6 +1135,20 @@ def main() -> int:
     if cmd == "report":
         print_report(build_report(_load(LEDGER)))
         return 0
+    if cmd == "lookup" and len(sys.argv) > 2:
+        # Read-only host check of the v5 stranded-settle path: which endpoint answered
+        # for this market and what result it gave ('' = not settled yet).
+        import stage0_collector as s0
+
+        def shown(url, params=None):
+            try:
+                return s0._get(url, params)
+            except Exception as e:  # noqa: BLE001
+                print(f"  {_endpoint(url)}: {type(e).__name__}: {str(e)[:120]}")
+                raise
+        res, where = lookup_result(sys.argv[2], shown)
+        print(f"{sys.argv[2]}: result={res!r} from={where}")
+        return 0 if res in ("yes", "no") else 1
     print(__doc__)
     return 1
 

@@ -351,12 +351,27 @@ def _selftest() -> int:
                     "lo": 0.80, "hi": 0.90, "v": 3, "thesis": "t"}
             hmod._save_overlay([rule])
             assert hmod.active_rules() == [rule]
+            # The overlay is retired (owner decision E, 2026-11-25): the trader keeps
+            # trading rules that are ACTIVE in the file when it starts - and only then.
+            import contextlib
+            import io
             import paper_trader as pt
-            merged, _, _ = pt._rules()
-            assert any(r["name"] == "HX_test" for r in merged), \
-                "paper_trader must merge Hermes overlay rules"
-            frozen_names = {r["name"] for r in __import__("shadow_book").RULES}
-            assert frozen_names <= {r["name"] for r in merged}
+            old_t, old_s = pt.HERMES_OVERLAY, dict(pt._OVERLAY)
+            try:
+                pt.HERMES_OVERLAY = hmod.OVERLAY
+                pt._OVERLAY.update(decided=False, active=False)        # a fresh start
+                with contextlib.redirect_stdout(io.StringIO()):         # its warning
+                    merged, _, _ = pt._rules()
+                assert any(r["name"] == "HX_test" for r in merged), \
+                    "paper_trader must keep trading an overlay active at its start"
+                frozen_names = {r["name"] for r in __import__("shadow_book").RULES}
+                assert frozen_names <= {r["name"] for r in merged}
+                hmod._save_overlay([])                                  # retired
+                assert {r["name"] for r in pt._rules()[0]} == frozen_names
+            finally:
+                pt.HERMES_OVERLAY = old_t
+                pt._OVERLAY.clear()
+                pt._OVERLAY.update(old_s)
         finally:
             hmod.OVERLAY, hmod.PROPOSALS = old_o, old_p
     print("selftest OK")
