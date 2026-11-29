@@ -13,8 +13,8 @@ within a degree or two. Strikes whose line sits well away from the current readi
 near-certain; buy that side at 97-99c and collect 1-3c. The question is whether the
 market's 1-3c discount is MORE than the true chance of a reading crossing the line.
 
-  py scripts/hourly_temps.py settlements --series A,B [--max 3000]   # -> data/hourly/
-  py scripts/hourly_temps.py stations --series A,B                   # IEM ASOS -> data/hourly/
+  py scripts/hourly_temps.py settlements --series A,B [--max N]      # -> data/hourly/
+  py scripts/hourly_temps.py stations --series A,B [--refresh]       # IEM ASOS -> data/hourly/
   py scripts/hourly_temps.py calibrate                               # which station/reading
   py scripts/hourly_temps.py conditional [--final data/sleeves/final]
   py scripts/hourly_temps.py selftest
@@ -165,6 +165,28 @@ def consistent(e: dict) -> bool:
     return all((v > s["strike"]) == (s["result"] == "yes") for s in e["strikes"])
 
 
+_DAY_TS: dict[str, float] = {}
+
+
+def _minute_ts(t: str) -> float:
+    """'YYYY-MM-DD HH:MM' (UTC) -> epoch seconds, exactly as datetime.strptime gives it;
+    ValueError for what strptime refuses. strptime was most of the report's run time (a
+    station file holds ~100,000 minutes), so the date is parsed once per day and the
+    clock part read directly; anything not in the plain zero-padded form goes to
+    strptime as before."""
+    t = t.strip()
+    hh, mm = t[11:13], t[14:16]
+    if (len(t) == 16 and t[10] == " " and t[13] == ":" and hh.isascii() and hh.isdigit()
+            and mm.isascii() and mm.isdigit() and int(hh) < 24 and int(mm) < 60):
+        day = _DAY_TS.get(t[:10])
+        if day is None:
+            day = datetime.strptime(t[:10], "%Y-%m-%d").replace(
+                tzinfo=timezone.utc).timestamp()
+            _DAY_TS[t[:10]] = day
+        return day + int(hh) * 3600 + int(mm) * 60
+    return datetime.strptime(t, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()
+
+
 def parse_iem_csv(text: str, value_col: str = "tmpf") -> dict[str, list[tuple[float, float]]]:
     """IEM asos.py / asos1min.py CSV -> {station: sorted [(ts, degF)]}; 'M' rows skipped."""
     out: dict[str, list] = {}
@@ -176,8 +198,7 @@ def parse_iem_csv(text: str, value_col: str = "tmpf") -> dict[str, list[tuple[fl
         if not st or not t or v is None:
             continue
         try:
-            ts = datetime.strptime(t.strip(), "%Y-%m-%d %H:%M").replace(
-                tzinfo=timezone.utc).timestamp()
+            ts = _minute_ts(t)
         except ValueError:
             continue
         out.setdefault(st, []).append((ts, v))
@@ -196,13 +217,22 @@ def c_tenths_to_f(c: float) -> float:
 
 # ── settlements ───────────────────────────────────────────────────────────────
 
-def fetch_settled(series: str, get=retrying_get, max_markets: int = 30000,
-                  sleep_s: float = 0.3) -> list[dict]:
-    """Every settled market of a series (cursor-paginated), slimmed to what we use."""
+def fetch_settled(series: str, get=retrying_get, max_markets: int | None = None,
+                  sleep_s: float = 0.3, info: dict | None = None) -> list[dict]:
+    """Every settled market of a series (cursor-paginated, newest first), slimmed to
+    what we use. It pages until the server's cursor ends. max_markets is an explicit cap
+    for a quick look: when it stops the walk with pages left, info["cut"] is set True -
+    the OLDEST markets are the ones left out. (It used to stop at 30,000 without a word:
+    an hourly series passes that about 125 days after it lists.)"""
     keep = ("ticker", "event_ticker", "strike_type", "floor_strike", "cap_strike",
             "open_time", "close_time", "result", "expiration_value", "yes_sub_title")
     out, cursor = [], None
-    while len(out) < max_markets:
+    info = {} if info is None else info
+    info["cut"] = False
+    while True:
+        if max_markets is not None and len(out) >= max_markets:
+            info["cut"] = bool(cursor)
+            break
         params = {"series_ticker": series, "status": "settled", "limit": 1000}
         if cursor:
             params["cursor"] = cursor
@@ -216,10 +246,12 @@ def fetch_settled(series: str, get=retrying_get, max_markets: int = 30000,
     return out
 
 
-def cmd_settlements(series_list: list[str], get=retrying_get, max_markets: int = 30000) -> int:
+def cmd_settlements(series_list: list[str], get=retrying_get,
+                    max_markets: int | None = None) -> int:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     for s in series_list:
-        ms = fetch_settled(s, get=get, max_markets=max_markets)
+        info: dict = {}
+        ms = fetch_settled(s, get=get, max_markets=max_markets, info=info)
         evs = event_rows(ms)
         path = OUT_DIR / f"settle_{s}.jsonl"
         with open(path, "w", encoding="utf-8") as f:
@@ -232,6 +264,11 @@ def cmd_settlements(series_list: list[str], get=retrying_get, max_markets: int =
                     f"{datetime.fromtimestamp(evs[-1]['settle_ts'], tz=timezone.utc):%Y-%m-%d}")
         print(f"{s}: {len(ms)} markets, {len(evs)} events {span}; "
               f"{bad} events whose results disagree with the reported value -> {path.name}")
+        if info["cut"]:
+            print(f"  [warn] {s}: STOPPED at the --max cap of {max_markets} markets with "
+                  f"more on the server - the history is CUT: nothing settled before "
+                  f"{span[:10] or 'the first stored event'} is stored. Run without --max "
+                  f"for all of it.")
     return 0
 
 
@@ -272,25 +309,97 @@ def fetch_1min(station: str, start_ts: float, end_ts: float, get_text=retrying_t
     return sorted(set(out))
 
 
-def cmd_stations(series_list: list[str], get_text=retrying_text) -> int:
+STATION_OVERLAP_S = 2 * 86400   # a top-up re-fetches the stored file's last 2 days: the
+                                # IEM archive fills late minutes in after the fact
+STATION_SLACK_S = 3600          # a file within this of an end of the span covers that end
+
+
+def _when(ts: float) -> str:
+    return f"{datetime.fromtimestamp(ts, tz=timezone.utc):%Y-%m-%d %H:%MZ}"
+
+
+def _write_station(path: Path, st: str, obs: list[tuple[float, float]]) -> None:
+    """The station CSV, written to a temp file beside it and swapped in: a stopped
+    write never leaves half a file where a whole one was."""
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("station,valid,tmpf\n")
+            for ts, v in obs:
+                f.write(f"{st},{datetime.fromtimestamp(ts, tz=timezone.utc):%Y-%m-%d %H:%M},{v}\n")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def cmd_stations(series_list: list[str], get_text=retrying_text, refresh: bool = False,
+                 now=time.time) -> int:
+    """One-minute readings for each series' proxy stations, covering its settlements
+    (first settlement - 3 h .. newest + 1 h). A station file already on disk is TOPPED
+    UP, not skipped: the span it is missing at either end is fetched - at the newest end
+    from 2 days before its last reading, so minutes the IEM archive filled in late are
+    picked up - and merged (a re-fetched minute replaces the stored one). --refresh
+    downloads every station whole again. One line per station either way. Returns 1 if a
+    file could not be written (Windows refuses while another program has it open)."""
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    rc = 0
     for s in series_list:
         evs = load_settlements(s)
         if not evs:
             print(f"{s}: no settlements file - run `settlements` first")
             continue
         a, b = evs[0]["settle_ts"] - 3 * 3600, evs[-1]["settle_ts"] + 3600
+        b_now = min(b, now())                       # nothing to fetch past this moment
         for st in PROXY[s]:
             path = OUT_DIR / f"asos1min_{st}.csv"
-            if path.exists():
+            have = []
+            if path.exists() and not refresh:
+                have = parse_iem_csv(path.read_text(encoding="utf-8")).get(st, [])
+                if not have:            # e.g. DPA, LOT, GYY: IEM has no 1-minute data
+                    print(f"{s} {st}: no readings on file (the IEM archive had no "
+                          f"1-minute data for it) - skipped; --refresh asks again")
+                    continue
+            if not have:
+                obs = fetch_1min(st, a, b, get_text=get_text)
+                verb = "re-downloaded" if refresh and path.exists() else "downloaded"
+                added = len(obs)
+            else:
+                first, last = have[0][0], have[-1][0]
+                spans = []
+                if first > a + STATION_SLACK_S:
+                    spans.append((a, first))
+                if last < b_now - STATION_SLACK_S:
+                    spans.append((max(a, last - STATION_OVERLAP_S), b))
+                if not spans:
+                    print(f"{s} {st}: up to date, {len(have)} readings "
+                          f"{_when(first)} .. {_when(last)} -> {path.name}")
+                    continue
+                merged = dict(have)
+                fetched = [x for lo, hi in spans
+                           for x in fetch_1min(st, lo, hi, get_text=get_text)]
+                added = sum(1 for ts, _ in fetched if ts not in merged)
+                merged.update(fetched)
+                obs = sorted(merged.items())
+                verb = "topped up"
+            try:
+                _write_station(path, st, obs)
+            except OSError as e:
+                print(f"{s} {st}: [warn] could not write {path.name} ({e}) - the old file "
+                      f"stays; close whatever has it open and run `stations` again")
+                rc = 1
                 continue
-            obs = fetch_1min(st, a, b, get_text=get_text)
-            with open(path, "w", encoding="utf-8") as f:
-                f.write("station,valid,tmpf\n")
-                for ts, v in obs:
-                    f.write(f"{st},{datetime.fromtimestamp(ts, tz=timezone.utc):%Y-%m-%d %H:%M},{v}\n")
-            print(f"{s} {st}: {len(obs)} one-minute readings -> {path.name}")
-    return 0
+            span = f"{_when(obs[0][0])} .. {_when(obs[-1][0])}" if obs else "no readings"
+            print(f"{s} {st}: {verb}, {added} new readings, {len(obs)} in all ({span}) "
+                  f"-> {path.name}")
+            if obs and obs[-1][0] < b_now - STATION_SLACK_S:
+                lag = (b_now - obs[-1][0]) / 3600.0
+                print(f"  [note] {st}: the IEM archive ends {lag:.0f} h before the newest "
+                      f"settlement - run `stations` again later to fill it")
+    return rc
 
 
 def load_1min(stations: list[str]) -> dict[str, list[tuple[float, float]]]:
@@ -486,8 +595,11 @@ def score(bets: list[dict], contracts: int = CONTRACTS, maker: bool = False) -> 
 
 
 def run_conditional(series_list: list[str], final_dir: Path,
-                    margins=MARGINS, entries=ENTRY_MINUTES) -> dict:
-    """-> {(minutes, D): {"bets": [...], "counts": {status: n}}} plus per-series bets."""
+                    margins=MARGINS, entries=ENTRY_MINUTES,
+                    one_min_by_series: dict | None = None) -> dict:
+    """-> {(minutes, D): {"bets": [...], "counts": {status: n}}} plus per-series bets.
+    one_min_by_series: {series: load_1min(PROXY[series])} already loaded (cmd_report
+    loads each series' station files once for all three sections)."""
     res: dict = {}
     for s in series_list:
         events = load_settlements(s)
@@ -495,7 +607,8 @@ def run_conditional(series_list: list[str], final_dir: Path,
         if not events or not candles:
             continue
         prev = prev_values(events)
-        one_min = load_1min(PROXY[s])
+        one_min = (one_min_by_series[s] if one_min_by_series is not None
+                   and s in one_min_by_series else load_1min(PROXY[s]))
         have = {tk for tk in candles}
         for e in events:
             if not any(x["ticker"] in have for x in e["strikes"]):
@@ -604,13 +717,22 @@ def report_conditional(res: dict) -> str:
 
 
 def cmd_report(series_list: list[str], final_dir: Path) -> int:
+    # each series' station files are parsed ONCE and shared by the three sections (they
+    # were parsed three times - most of the report's run time, growing with the history)
+    one_min: dict[str, dict] = {}
+
+    def readings(s: str) -> dict:
+        if s not in one_min:
+            one_min[s] = load_1min(PROXY[s])
+        return one_min[s]
+
     print("== calibration: can the settlement value be known in advance? (degF) ==")
     for s in series_list:
         ev = load_settlements(s)
         if not ev:
             print(f"{s}: no settlements file")
             continue
-        c = calibrate(s, ev, load_1min(PROXY[s]))
+        c = calibrate(s, ev, readings(s))
         for k in ("persistence", "proxy"):
             x = c[k]
             if x["n"]:
@@ -623,7 +745,7 @@ def cmd_report(series_list: list[str], final_dir: Path) -> int:
         ev = load_settlements(s)
         if not ev:
             continue
-        om = load_1min(PROXY[s])
+        om = readings(s)
         prev = prev_values(ev)
         rd = {"60": prev}
         r30 = {}
@@ -643,7 +765,7 @@ def cmd_report(series_list: list[str], final_dir: Path) -> int:
     print("   one bet per event (in-band strike with the largest margin), 10 contracts,")
     print("   taker fee ceil(0.07*10*P*(1-P)) per order; maker = no fee. p = exact, one-sided")
     print("   (sleeve_paper.forward_stats). Counts at right are events with NO bet.")
-    res = run_conditional(series_list, final_dir)
+    res = run_conditional(series_list, final_dir, one_min_by_series=one_min)
     print(report_conditional(res))
     print("\nby series (taker):")
     for (mins, D) in sorted(res, key=lambda k: (-k[0], k[1])):
@@ -675,9 +797,10 @@ def main() -> int:
     if cmd == "selftest":
         return _selftest()
     if cmd == "settlements":
-        return cmd_settlements(series, max_markets=int(_arg(a, "--max", 30000)))
+        mx = _arg(a, "--max")
+        return cmd_settlements(series, max_markets=int(mx) if mx is not None else None)
     if cmd == "stations":
-        return cmd_stations(series)
+        return cmd_stations(series, refresh="--refresh" in a)
     if cmd in ("report", "conditional", "calibrate"):
         return cmd_report(series, Path(_arg(a, "--final", str(ROOT / "data" / "sleeves" / "final"))))
     print(__doc__)

@@ -314,16 +314,24 @@ def fetch_candles(series: str, ticker: str, open_iso: str, close_iso: str,
 
 
 def _seen_tickers(path: Path) -> set:
+    """Tickers that have a market row in a backfill file (the resume's 'already fetched').
+    Streamed line by line: the file can hold millions of candle rows (1.3 GB for the
+    weather backfill), and reading it whole cost about twice its size in memory. Only
+    lines containing "market" are parsed - candle rows, the bulk of the file, cannot be
+    market rows without the word - and the exact check below still decides."""
     seen = set()
     if not path.exists():
         return seen
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            d = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if d.get("t") == "market":
-            seen.add(d.get("ticker"))
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if '"market"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if d.get("t") == "market":
+                seen.add(d.get("ticker"))
     return seen
 
 
@@ -479,32 +487,41 @@ def cmd_export() -> int:
     if not OUT.exists():
         print(f"nothing to export - run backfill first ({OUT} missing)")
         return 1
+    # Streamed, and per candle only what the export writes: (sort key, time, bid, ask).
+    # Reading the file whole and keeping every parsed candle row took about 3 KB per
+    # candle - some 9 GB for the 3.1M-candle weather backfill. The candles are still all
+    # held, because a market's candles are sorted and may sit before its market row.
+    # The output is byte-identical: the last market row for a ticker wins but keeps its
+    # first position (dict assignment), a candle row without a ticker raises (KeyError),
+    # and the stable sort on the same key keeps equal times in file order - dropping the
+    # candles the writer would skip anyway (no time; neither price) moves no other one.
     markets: dict[str, dict] = {}
     candles: dict[str, list] = {}
-    for line in OUT.read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            d = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if d.get("t") == "market":
-            markets[d["ticker"]] = d
-        elif d.get("t") == "candle":
-            candles.setdefault(d["ticker"], []).append(d)
+    with open(OUT, "r", encoding="utf-8", errors="replace") as src:
+        for line in src:
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if d.get("t") == "market":
+                markets[d["ticker"]] = d
+            elif d.get("t") == "candle":
+                cs = candles.setdefault(d["ticker"], [])
+                ts = d.get("end_period_ts")
+                if ts is None:
+                    continue
+                yb = _dollars(d, "yes_bid")
+                ya = _dollars(d, "yes_ask")
+                if yb is None and ya is None:
+                    continue
+                cs.append((ts or 0, ts, yb, ya))
     n_obs = n_set = 0
     with open(EXPORT, "w", encoding="utf-8") as f:
         for tk, m in markets.items():
             close_ts = _iso_to_ts(m.get("close_time"))
             if close_ts is None:
                 continue
-            for c in sorted(candles.get(tk, []),
-                            key=lambda c: c.get("end_period_ts") or 0):
-                ts = c.get("end_period_ts")
-                if ts is None:
-                    continue
-                yb = _dollars(c, "yes_bid")
-                ya = _dollars(c, "yes_ask")
-                if yb is None and ya is None:
-                    continue
+            for _key, ts, yb, ya in sorted(candles.get(tk, []), key=lambda c: c[0]):
                 mins_left = (close_ts - float(ts)) / 60.0
                 if mins_left <= 0:
                     continue

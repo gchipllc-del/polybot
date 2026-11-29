@@ -149,6 +149,10 @@ Data checks:
 6. **Outages are not modelled.** The trader misses events whenever the PC, network or
    process is down; this replay never does.
 
-Reproduce: the helper scripts lived outside the repo (`/tmp/replay/`). They are a thin
-wrapper around `sleeve_scan.cmd_backfill` that backs off on Kalshi 429s, plus the
-`strategy_check` calls listed above.
+Reproduce: the helper scripts lived outside the repo (`/tmp/replay/`). They were a thin
+wrapper around `sleeve_scan.cmd_backfill` that backed off on Kalshi 429s, plus the
+`strategy_check` calls listed above. Since 2026-11-25 the backfill retries 429s, 5xx,
+timeouts and dropped connections itself (8 tries per request, about a minute and a half)
+and exits 1 with the markets it could not fetch; call `sleeve_scan.py backfill` directly
+and re-run it when it says `NOT COMPLETE`. Do not wrap it in another retry loop: each
+outer retry would stack on the built-in eight and multiply the wait.
