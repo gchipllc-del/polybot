@@ -99,7 +99,7 @@ def test_one_bet_per_event_per_rule_across_cycles(tmp_path):
     assert sorted(r["rule"] for r in opens) == ["FLB_FAV_KXINX", "FLB_LONG_KXINX"]
 
 
-def test_depth_gate_refuses_and_failed_lookups_are_counted(tmp_path):
+def test_depth_gate_refuses_and_failed_lookups_are_counted(tmp_path, monkeypatch):
     rp, lp = _setup(tmp_path)
     get = _getter([mk("KXINX-E1-A", "KXINX-E1", 88, 86)])
     s = sp.run_cycle(get, NOW, rp, lp, depth_fn=lambda t, s, p: 0,
@@ -111,6 +111,8 @@ def test_depth_gate_refuses_and_failed_lookups_are_counted(tmp_path):
                       regime_fn=lambda: {"regime": "good", "mult": 1.0}, heartbeat=None)
     assert (s2["opened"], s2["ungated"], s2["depth_errors"]) == (0, 0, 2)
     # with NO credentials configured there is no gate to ask: admitted, counted ungated
+    # no credentials here - and none read from a real .env on a credentialed host
+    monkeypatch.setattr(sp, "_default_depth_fn", lambda: None)
     s3 = sp.run_cycle(get, NOW, rp, lp, regime_fn=lambda: {"regime": "good", "mult": 1.0},
                       heartbeat=None, creds_fn=lambda: False)
     assert (s3["opened"], s3["ungated"], s3["depth_errors"]) == (2, 2, 0)
