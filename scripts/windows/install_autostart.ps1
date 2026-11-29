@@ -4,9 +4,10 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\windows\install_autostart.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\windows\install_autostart.ps1 -Uninstall
 #
-# Registers two Scheduled Tasks (current user, at logon, hidden window):
-#   PolybotDashboards -> py scripts\run_dashboards.py     (crypto :5153, weather :5154)
+# Registers the Scheduled Tasks below (current user, at logon, hidden window), e.g.:
+#   PolybotDashboards -> py scripts\run_dashboards.py     (crypto :5153, command center :5155)
 #   PolybotStage0     -> py scripts\stage0_collector.py collect
+# and removes the retired ones ($retired) if an earlier run registered them.
 # Logs land in the repo's logs\ folder (each child writes its own log).
 param([switch]$Uninstall)
 
@@ -21,28 +22,44 @@ $tasks = @(
     # and restart anything dead. This is the layer that makes breakage self-correcting
     # instead of something you discover days later.
     @{ Name = "PolybotHealth";     Args = "scripts\healthcheck.py --repair --quiet --log --fast";
-       Every = 15 },
-    # Hermes: daily bounded-optimizer review. READ-ONLY - it can only write proposals;
-    # activating one always requires a human running `hermes.py apply <name>`.
-    @{ Name = "PolybotHermes";     Args = "scripts\hermes.py review";
-       Every = 1440 },
+       Every = 15; LimitMin = 10 },
     # News agent: hourly good-day / cautious-day regime (lib/news_regime.py). Writes
     # data\news_regime.jsonl; the paper trader stamps each entry with it. Runs and
     # exits, so it reads "Ready" between runs - that is normal, like PolybotHealth.
+    # A run that never ends used to block every later hourly start (IgnoreNew), so this
+    # run-and-exit task gets a real time limit; news_agent.py also ends itself after
+    # 15 min, because Windows skips the limit for a run started on demand.
     @{ Name = "PolybotNews";       Args = "scripts\news_agent.py run --quiet";
-       Every = 60 },
+       Every = 60; LimitMin = 20 },
     # Multi-sleeve forward paper trader (scripts\sleeve_paper.py): pre-registered rules on
     # every sleeve worth watching, same fill gate as PolybotPaper. Long-running, like it.
     @{ Name = "PolybotSleeves";    Args = "scripts\sleeve_paper.py run" }
 )
+
+# Retired 2026-11-25 (owner decision E). PolybotHermes ran the daily bounded-optimizer
+# review, which only ever wrote proposals; `py scripts\hermes.py review` still works by
+# hand. A registration left by an earlier install is removed - quietly when there is none.
+$retired = @("PolybotHermes")
+
+function Remove-Retired {
+    foreach ($name in $retired) {
+        if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) {
+            Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
+            Write-Host "removed retired task $name"
+        }
+    }
+}
 
 if ($Uninstall) {
     foreach ($t in $tasks) {
         Unregister-ScheduledTask -TaskName $t.Name -Confirm:$false -ErrorAction SilentlyContinue
         Write-Host "removed $($t.Name)"
     }
+    Remove-Retired
     exit 0
 }
+
+Remove-Retired
 
 # find the python launcher (py.exe) or python.exe
 $py = (Get-Command py -ErrorAction SilentlyContinue).Source
@@ -64,9 +81,12 @@ foreach ($t in $tasks) {
     $everyMin = if ($t.Every) { [int]$t.Every } else { 10 }
     $tRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
         -RepetitionInterval (New-TimeSpan -Minutes $everyMin)
+    # The long-running bots may run for ever; a run-and-exit task (LimitMin) may not.
+    $limit = New-TimeSpan -Days 3650
+    if ($t.LimitMin) { $limit = New-TimeSpan -Minutes ([int]$t.LimitMin) }
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
-        -ExecutionTimeLimit (New-TimeSpan -Days 3650) -MultipleInstances IgnoreNew `
+        -ExecutionTimeLimit $limit -MultipleInstances IgnoreNew `
         -StartWhenAvailable
     Register-ScheduledTask -TaskName $t.Name -Action $action -Trigger $tLogon, $tRepeat `
         -Settings $settings -Force | Out-Null
@@ -76,7 +96,7 @@ foreach ($t in $tasks) {
 
 Write-Host ""
 Write-Host "Done. Every task runs now, at every logon, and on its repeat timer if it dies."
-Write-Host "  dashboards : http://127.0.0.1:5153  and  http://127.0.0.1:5154"
+Write-Host "  dashboards : http://127.0.0.1:5153 (crypto)  and  http://127.0.0.1:5155 (command center)"
 Write-Host "  collector  : py scripts\stage0_collector.py report"
 Write-Host "  paper      : py scripts\paper_trader.py report    (forward-only, no real orders)"
 Write-Host "  shadow     : py scripts\shadow_book.py report"

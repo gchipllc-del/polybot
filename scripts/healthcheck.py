@@ -50,6 +50,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 IS_WIN = sys.platform.startswith("win")
 TASKS = ["PolybotDashboards", "PolybotStage0", "PolybotPaper", "PolybotSleeves"]
 NEWS_TASK = "PolybotNews"                # hourly, runs and exits: 'Ready' is its normal state
+RETIRED_TASKS = ["PolybotHermes"]        # no longer installed (owner decision E, 2026-11-25)
 TASK_CMD = {                             # what each task runs (install_autostart.ps1)
     "PolybotDashboards": "scripts\\run_dashboards.py",
     "PolybotStage0": "scripts\\stage0_collector.py collect",
@@ -63,7 +64,7 @@ QUERY_DONE = "polybot-task-query-done"   # echoed after the task list: PowerShel
 PORTS = [("crypto dashboard", 5153), ("weather dashboard", 5154), ("command center", 5155)]
 STAGE0_LOG = ROOT / "data" / "stage0_crypto.jsonl"
 PAPER_LOG = ROOT / "data" / "paper_crypto15.jsonl"
-HISTORY_LOG = ROOT / "data" / "stage0_history.jsonl"
+HISTORY_LOG = ROOT / "data" / "stage0_history.jsonl"   # the trend snapshot: retired, not judged
 
 # A collector cycle is 60s; anything past 10 minutes means it is not actually working
 # even if the process exists. This threshold is the whole point of the file.
@@ -83,6 +84,11 @@ SLEEVE_CYCLE_MIN = 2.0
 PAPER_OVERDUE_MIN = 60.0
 SLEEVE_OVERDUE_H = 24.0
 STREAK_FAIL = 3          # consecutive bad cycles, counted by the trader, before a FAIL
+# Sleeve fill gate (trader VERSION 3): a candidate whose order-book lookup fails is now
+# SKIPPED, not booked unchecked. So a lookup that keeps failing means the trader is
+# silently entering nothing. The trader counts depth_errors (this cycle) and
+# depth_error_streak (cycles in a row where checks were needed and none succeeded).
+DEPTH_STREAK_FAIL = 5
 # The quiet-rule check (see _quiet_rules): a rule with enough recent entries to have a
 # rhythm has opened nothing for longer than that rhythm allows.
 QUIET_WINDOW_DAYS = 7.0
@@ -727,7 +733,7 @@ def check_tasks(repair: bool) -> None:
     if not IS_WIN:
         record(WARN, "tasks", "not Windows - skipping scheduled-task check")
         return
-    states, answered = _task_states(TASKS + [NEWS_TASK])
+    states, answered = _task_states(TASKS + [NEWS_TASK] + RETIRED_TASKS)
     if not answered and not states:
         # No answer is not "four tasks missing": that sent the owner to re-run the
         # installer while everything was running. Nothing is known, so nothing is repaired.
@@ -756,6 +762,10 @@ def check_tasks(repair: bool) -> None:
         record(WARN, "tasks", f"Task Scheduler's answer was cut short - state unknown for "
                               f"{', '.join(unknown)}")
     _news_task(states.get(NEWS_TASK), repair)
+    for t in RETIRED_TASKS:              # a note, never a fault, and never touched
+        if t in states:
+            record(OK, "tasks", f"{t} is retired ('{states[t]}') - re-run "
+                                f"install_autostart.ps1 to remove it")
 
 
 def check_ports() -> None:
@@ -766,49 +776,99 @@ def check_ports() -> None:
             record(FAIL, "ports", f"{name} NOT listening on {port}")
 
 
+# The crypto page rebuilds its /api/all snapshot in the background and serves the last
+# one meanwhile - so a rebuild that hangs, or one that cannot start (a process short of
+# memory), froze the page for good behind HTTP 200 with every panel looking fine. The
+# body says how the rebuilding is going (lib/kalshi_dashboard.py, since wave 1):
+# rebuild_started (ISO, the rebuild in flight) and last_rebuild_error. A dashboard on
+# older code sends neither: unknown, judged as before. (age_s is NOT judged: a lone
+# request after an idle stretch always gets an old snapshot and starts its rebuild.)
+API_REBUILD_SLOW_MIN = 3.0      # a rebuild takes ~15 s today, ~65 s at five times the data
+API_REBUILD_STUCK_MIN = 10.0
+
+
+def _fetch_api() -> dict:
+    """GET /api/all on the crypto dashboard - one seam, so tests serve the body."""
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open("http://127.0.0.1:5153/api/all", timeout=8) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+    if not isinstance(data, dict):
+        raise ValueError("body is not a JSON object")
+    return data
+
+
 def check_api() -> None:
     """A serving port proves nothing - the payload has to be valid. This is the check
     that would have caught the tradingcore 500s while the page still 'loaded'."""
     if not _listening(5153):
         record(WARN, "api", "skipped (dashboard not serving)")
+        _forget("api.")
         return
-    import urllib.request
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open("http://127.0.0.1:5153/api/all", timeout=8) as r:
-            data = json.loads(r.read().decode("utf-8", "replace"))
+        data = _fetch_api()
     except Exception as e:  # noqa: BLE001
         record(FAIL, "api", f"/api/all unreachable: {type(e).__name__}")
+        _forget("api.")
         return
+    rebuild_bad = _judge_rebuild(data)
     broken = [k for k, v in data.items() if isinstance(v, dict) and v.get("error")]
     if broken:
         for k in broken:
             record(WARN, "api", f"panel '{k}' reports: {str(data[k]['error'])[:70]}")
-    else:
+    elif not rebuild_bad:
         record(OK, "api", f"/api/all healthy ({len(data)} panels, no errors)")
+
+
+def _judge_rebuild(data: dict) -> bool:
+    """[api] findings about the snapshot rebuild itself; True when there was one."""
+    err = data.get("last_rebuild_error")
+    if isinstance(err, str) and err.strip():
+        # one failed rebuild may be a moment's trouble; still failing at the next run
+        # (15 min, some thirty rebuild attempts later) means the page is frozen
+        again = _confirmed("api.rebuild_error", True)
+        record(FAIL if again else WARN, "api",
+               f"the crypto page's snapshot rebuild is failing"
+               f"{', and was at the previous check - its numbers are frozen' if again else ''}"
+               f": {err[:120]}")
+        return True
+    _lasting("api.rebuild_error", False)
+    started = _epoch(data.get("rebuild_started")) if data.get("rebuild_started") else None
+    if started is None:
+        return False
+    running = (_now() - started) / 60.0
+    if running > API_REBUILD_STUCK_MIN:
+        record(FAIL, "api", f"the crypto page's snapshot rebuild has been running for "
+                            f"{running:.0f} min (normally well under a minute) - it is stuck "
+                            f"and the page shows a frozen snapshot; restart PolybotDashboards")
+        return True
+    if running > API_REBUILD_SLOW_MIN:
+        record(WARN, "api", f"the crypto page's snapshot rebuild has been running for "
+                            f"{running:.0f} min (normally well under a minute)")
+        return True
+    return False
 
 
 def check_data_flow() -> None:
     """The silent killer: everything 'up' but no data accruing."""
     age = _age_min(STAGE0_LOG)
-    rows = _rows(STAGE0_LOG)
+    try:            # its size, not a count of its rows: counting read the whole file
+        size = f"{STAGE0_LOG.stat().st_size / 1e6:.1f} MB"
+    except OSError:
+        size = "size unknown"
     if age is None:
         record(FAIL, "data", "stage0_crypto.jsonl missing - collector has never written")
     elif age > STAGE0_STALE_MIN:
         record(FAIL, "data", f"stage0 log STALE {age:.0f} min (cycle is 60s) - "
                              f"collector alive but not collecting")
     else:
-        record(OK, "data", f"stage0 fresh ({age:.1f} min, {rows} rows)")
+        record(OK, "data", f"stage0 fresh ({age:.1f} min, {size})")
 
     if PAPER_LOG.exists():
         _judge_paper_ledger()
     else:
         record(WARN, "data", "paper ledger empty - no rule has fired yet")
 
-    if HISTORY_LOG.exists():
-        record(OK, "data", f"trend history {_rows(HISTORY_LOG)} snapshots")
-    else:
-        record(WARN, "data", "no trend snapshots yet (written hourly)")
 
 
 def _judge_paper_ledger() -> None:
@@ -962,21 +1022,167 @@ def check_crypto_paper() -> None:
                         + (f", clock {skew:+.1f}s vs Kalshi" if skew is not None else ""))
 
 
+# ── the collector log's TAIL: what the 24-hour judgements need, and no more ───
+#
+# The watchdog used to parse the whole collector log every 15 minutes (8-10 s and 1.2 GB
+# on the host's 100 MB log, about 50 s and 5.7 GB at five times that, MemoryError under
+# a 1 GB cap) to judge its last 24 hours - 1.6% of the rows. diagnostics judges PASS /
+# FAIL on the last RECENT_HOURS of a file's own timeline and only ever prints what is
+# older as 'history', so the watchdog reads the tail: the last STAGE0_TAIL_START bytes,
+# doubled until they reach STAGE0_TAIL_H before the newest row (twice the window, so
+# the checks that look back - the row before a hole, an earlier settle - see it). Each
+# attempt is ONE open + seek + read + close: the collector replaces this file once a day
+# when it moves old rows to data/archive (Windows cannot replace an open file), and an
+# attempt that meets a shorter or replaced file just reads that one.
+# `py scripts/diagnostics.py run` still reads every row, history notes included.
+
+STAGE0_TAIL_H = 48.0
+STAGE0_TAIL_START = 8_000_000
+_tail_memo: dict = {}
+
+
+def _parse_rows(lines) -> list[dict]:
+    """diagnostics._load's row shapes: a dict per non-blank line, a line that is not a
+    JSON object kept as {'_unparseable': True} (A1 counts those)."""
+    rows = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            d = None
+        rows.append(d if isinstance(d, dict) else {"_unparseable": True})
+    return rows
+
+
+def _read_tail(p: Path, n: int) -> tuple[bytes, int, tuple] | None:
+    """(the last n bytes from a line start, their offset, (size, mtime_ns)) in one open.
+    A first line cut in half by the seek is dropped. None = no file."""
+    try:
+        with open(p, "rb") as f:
+            st = os.fstat(f.fileno())
+            start = max(0, st.st_size - n)
+            f.seek(start)
+            data = f.read(st.st_size - start)
+    except OSError:
+        return None
+    if start > 0:
+        nl = data.find(b"\n")
+        data, start = (data[nl + 1:], start + nl + 1) if nl >= 0 else (b"", st.st_size)
+    return data, start, (st.st_size, st.st_mtime_ns)
+
+
+def _stage0_tail(back_to: float | None = None) -> list[dict]:
+    """Rows of the collector log reaching STAGE0_TAIL_H before its newest timestamp, and
+    at least back to epoch `back_to` when given (or the whole file). See above."""
+    p = STAGE0_LOG
+
+    def enough(m: dict) -> bool:
+        if m["start"] == 0:
+            return True
+        if m["first"] is None:
+            return False
+        need = m["newest"] - STAGE0_TAIL_H * 3600.0
+        return m["first"] <= (need if back_to is None else min(need, back_to))
+
+    n = STAGE0_TAIL_START
+    while True:
+        got = _read_tail(p, n)
+        if got is None:
+            return []
+        data, start, ident = got
+        if _tail_memo.get("key") == (str(p), ident) and enough(_tail_memo):
+            return _tail_memo["rows"]            # this file, unchanged, already read
+        rows = _parse_rows(data.decode("utf-8", "replace").splitlines())
+        stamps = [t for t in (_epoch(r.get("ts")) for r in rows if "ts" in r)
+                  if t is not None]
+        m = {"key": (str(p), ident), "start": start, "rows": rows,
+             "first": stamps[0] if stamps else None,
+             "newest": max(stamps) if stamps else None}
+        if enough(m):
+            break
+        n *= 2
+    if start > 0:
+        m["rows"] = _before_holes(p, rows, start, data[:256]) + rows
+    _tail_memo.clear()
+    _tail_memo.update(m)
+    return m["rows"]
+
+
+
+def _before_holes(p: Path, rows: list[dict], end: int, head: bytes) -> list[dict]:
+    """The one case a tail cannot see on its own (news-health#4's fix risk): ONE series
+    missing for days and back within the last day while the others kept running - its
+    last row before the hole lies before the tail, so diagnostics D2 saw no hole. For
+    each series whose first observation in the tail comes a full GAP_FAIL_S after the
+    tail begins, find its last observation before the tail (a byte search backwards, no
+    JSON parsing) and hand it to D2 ahead of the tail. A series that is simply new has
+    none, and nothing is added. If the file was replaced since the tail was read (its
+    bytes at `end` differ), nothing is added this run - the next run reads it afresh."""
+    import re
+    first: dict[str, float] = {}
+    t0 = None
+    for r in rows:
+        t = _epoch(r.get("ts")) if "ts" in r else None
+        if t is None:
+            continue
+        t0 = t if t0 is None else t0
+        s = r.get("series")
+        if r.get("t") == "obs" and isinstance(s, str) and s not in first:
+            first[s] = t
+    if t0 is None:
+        return []
+    try:
+        import diagnostics as dg
+        gap = dg.GAP_FAIL_S
+    except Exception:  # noqa: BLE001
+        gap = 86400.0
+    late = [s for s, t in first.items() if t - t0 >= gap]
+    found = []
+    for s in late:
+        row = _last_obs_before(p, end, head, re.compile(
+            rb'"series"\s*:\s*' + re.escape(json.dumps(s).encode())))
+        if row is not None:
+            found.append(row)
+    return sorted(found, key=lambda r: _epoch(r.get("ts")) or 0.0)
+
+
+def _last_obs_before(p: Path, end: int, head: bytes, pat, chunk: int = 4 << 20) -> dict | None:
+    """The last 'obs' row matching `pat` in bytes [0, end) of the file, read backwards in
+    chunks in one open; None when there is none or the file is no longer the one read."""
+    try:
+        with open(p, "rb") as f:
+            f.seek(end)
+            if f.read(len(head)) != head:
+                return None                       # replaced or rewritten since
+            pos, carry = end, b""
+            while pos > 0:
+                lo = max(0, pos - chunk)
+                f.seek(lo)
+                buf = f.read(pos - lo) + carry
+                pos = lo
+                if lo > 0:                        # the first line may be cut: next round
+                    nl = buf.find(b"\n")
+                    carry, buf = (buf, b"") if nl < 0 else (buf[:nl + 1], buf[nl + 1:])
+                for m in reversed(list(pat.finditer(buf))):
+                    a = buf.rfind(b"\n", 0, m.start()) + 1
+                    b = buf.find(b"\n", m.end())
+                    row = _parse_rows([buf[a:b if b >= 0 else len(buf)]
+                                       .decode("utf-8", "replace")])
+                    if row and row[0].get("t") == "obs":
+                        return row[0]
+    except OSError:
+        return None
+    return None
+
+
 def check_depth_coverage() -> None:
     """Bug 6 was invisible for days: rows written with no order-book depth at all."""
     if not STAGE0_LOG.exists():
         return
     total = with_depth = 0
-    try:
-        with STAGE0_LOG.open("r", encoding="utf-8", errors="replace") as f:
-            tail = f.readlines()[-400:]
-    except OSError:
-        return
-    for line in tail:
-        try:
-            d = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+    for d in _stage0_tail()[-400:]:
         if d.get("t") == "obs":
             total += 1
             if d.get("book"):
@@ -1013,7 +1219,8 @@ def _scan_crypto_ledger() -> dict:
     key = (str(PAPER_LOG), st.st_size, st.st_mtime_ns)
     if _scan_memo.get("key") != key:
         import diagnostics as dg
-        rows = dg._load(PAPER_LOG)
+        rows = _ledger_rows(dg) if dg.LEDGER.resolve() == PAPER_LOG.resolve() \
+            else dg._load(PAPER_LOG)
         start = dg._recent_start(rows)
         opened: dict[tuple, dict] = {}
         closed: set = set()
@@ -1077,14 +1284,60 @@ def check_ledger_integrity() -> None:
         record(OK, "ledger", f"{counts}, no duplicates")
 
 
+def _ledger_rows(dg) -> list[dict]:
+    """The crypto ledger's rows, parsed once per run for [ledger] and [model] while the
+    file is unchanged (it was parsed twice)."""
+    p = dg.LEDGER
+    try:
+        st = p.stat()
+        key = (str(p), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return []
+    if _ledger_memo.get("key") != key:
+        _ledger_memo.clear()
+        _ledger_memo.update(key=key, rows=dg._load(p))
+    return _ledger_memo["rows"]
+
+
+_ledger_memo: dict = {}
+
+
+def _settles_from(dg, ledger: list[dict]) -> float | None:
+    """How far back the collector tail must reach for C2: a close in the ledger's own
+    recent window is checked against the collector's settle for that market, written
+    minutes after its window - so reach 6 h before the ledger's window begins. On a
+    healthy host that is inside the tail anyway; after a trader outage of days it is not."""
+    if not ledger:
+        return None
+    start = dg._recent_start(ledger)
+    t = _epoch(ledger[start].get("ts")) if start < len(ledger) else None
+    if t is None:
+        return None
+    # A close written NOW for a market whose window ended days ago (the per-market
+    # settlement of a position stranded by a long outage) is checked against a collector
+    # settle as old as that market: reach back to the open of every recent close.
+    late = {(r.get("ticker"), r.get("rule")) for r in ledger[start:] if r.get("t") == "close"}
+    for r in ledger[:start]:
+        if r.get("t") == "open" and (r.get("ticker"), r.get("rule")) in late:
+            o = _epoch(r.get("ts"))
+            if o is not None and o < t:
+                t = o
+    return t - 6 * 3600.0
+
+
 def check_model_integrity() -> None:
     """The A/B/C/D layer (scripts/diagnostics.py): input bounds, exact-cents ledger
     conservation, pricing-model identities, edge-case behavior - run against the LIVE
     files every watchdog cycle. A process can be alive, fresh, and serving while the
-    ledger quietly stops conserving; this is the check that notices the same day."""
+    ledger quietly stops conserving; this is the check that notices the same day.
+
+    The collector log is read as its TAIL (see _stage0_tail): diagnostics only FAILs on
+    the last 24 h, so the verdict is the full read's; the 'history' notes about older
+    rows are left to `py scripts/diagnostics.py run`, which still reads every row."""
     try:
         import diagnostics as dg
-        results = (dg.run_all(dg._load(dg.STAGE0), dg._load(dg.LEDGER))
+        ledger = _ledger_rows(dg)
+        results = (dg.run_all(_stage0_tail(_settles_from(dg, ledger)), ledger)
                    + dg.run_sleeve_ledger(dg._load(dg.SLEEVE_LEDGER)))
     except Exception as e:  # noqa: BLE001
         record(FAIL, "model", f"diagnostics raised {type(e).__name__}: {str(e)[:70]}")
@@ -1230,11 +1483,24 @@ def check_sleeve_paper() -> None:
         record(WARN, "sleeves", "no sleeve rules yet - run: py scripts\\sleeve_scan.py "
                                 "discover, then py scripts\\sleeve_paper.py register-probes")
         return
+    dstreak = _n(s, "depth_error_streak")
+    blind = dstreak is not None and dstreak >= DEPTH_STREAK_FAIL
+    if dstreak:                 # entering nothing: not the rules' own rhythm (_quiet_rules)
+        _sleeve_idle_for(dstreak * SLEEVE_CYCLE_MIN)
+    if blind:
+        skipped = _n(s, "depth_errors")
+        last = f" ({skipped:.0f} candidate(s) skipped in the last)" if skipped else ""
+        record(FAIL, "sleeves", f"every fill check has failed for {dstreak:.0f} cycles in a "
+                                f"row{last} - the fill gate skips a candidate it cannot "
+                                f"check, so the sleeve trader is entering NOTHING; the "
+                                f"order-book lookup is failing (signing? see [auth])")
     ledger_warnings, ledger_notes = _sleeve_ledger_warnings(s)
-    for warning in _sleeve_cycle_warnings(s) + ledger_warnings:
+    for warning in _sleeve_cycle_warnings(s, blind) + ledger_warnings:
         record(WARN, "sleeves", warning)
     for note in ledger_notes:
         record(OK, "sleeves", note)
+    if blind:
+        return
     ug = f", {s['ungated']} ungated" if s.get("ungated") else ""
     record(OK, "sleeves", f"{rules} rules on {s.get('series', '?')} sleeves, "
                           f"{s.get('open_now', 0)} open{ug} (cycle {age:.0f} min ago)")
@@ -1381,11 +1647,17 @@ def _sleeve_ledger_findings(rows: list[dict], rules, hb: dict) -> tuple[list[str
     return out, notes
 
 
-def _sleeve_cycle_warnings(s: dict) -> list[str]:
+def _sleeve_cycle_warnings(s: dict, blind: bool = False) -> list[str]:
     """What the last sleeve cycle says went wrong short of a failure. Per-cycle counters
-    (failed polls, skipped markets, failed list calls) must be seen on two runs in a
-    row; a streak the trader counted itself, and a full cap, are states already."""
+    (failed polls, skipped markets, failed list calls, failed fill checks) must be seen
+    on two runs in a row; a streak the trader counted itself, and a full cap, are states
+    already. `blind`: the fill-check streak is already a FAIL - not said twice."""
     out = []
+    depth = _n(s, "depth_errors")
+    if _confirmed("sleeves.depth_errors", bool(depth)) and not blind:
+        out.append(f"fill checks are failing: {depth:.0f} candidate(s) skipped in the last "
+                   f"cycle because their order-book lookup failed, and already at the "
+                   f"previous check - those entries are lost (see [auth])")
     errors, series = _n(s, "errors"), s.get("series", "?")
     streaks = s.get("series_fail_streak")
     stuck = sorted((k for k, v in streaks.items()

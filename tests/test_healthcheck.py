@@ -64,6 +64,8 @@ def results(monkeypatch):
     out = []
     monkeypatch.setattr(hc, "_results", out)
     monkeypatch.setattr(hc, "_scan_memo", {}, raising=False)
+    monkeypatch.setattr(hc, "_tail_memo", {}, raising=False)
+    monkeypatch.setattr(hc, "_ledger_memo", {}, raising=False)
     return out
 
 
@@ -489,6 +491,24 @@ def test_a_stale_crypto_heartbeat_means_not_cycling(results, world):
     assert _said(results, "paper") == [(hc.WARN, "heartbeat unreadable")]
 
 
+def test_a_stale_heartbeat_beside_a_ledger_not_yet_quiet_is_a_warning(results, world):
+    """A healthy trader can go more than 10 minutes between an entry and its settlement,
+    so a ledger 15 minutes old is not yet quiet by its own 20-minute bar: the stale
+    heartbeat beside it is 'not being written' (WARN), never FAIL 'not cycling'. The
+    bar was 10 minutes, which turned this exact case red."""
+    world.write("paper_crypto15.jsonl", "{}\n", age_min=15)
+    world.write(hc.PAPER_HB, TODAYS_CRYPTO_HEARTBEAT, age_min=30)
+    hc.check_crypto_paper()
+    ((status, msg),) = _said(results, "paper")
+    assert status == hc.WARN and "heartbeat is not being written" in msg, msg
+
+    world.age("paper_crypto15.jsonl", 21)         # past the ledger's own bar: not cycling
+    results.clear()
+    hc.check_crypto_paper()
+    ((status, msg),) = _said(results, "paper")
+    assert status == hc.FAIL and "not cycling" in msg, msg
+
+
 def test_failing_requests_warn_only_when_seen_on_two_runs(results, world):
     """One failed request in the one cycle in fifteen that the watchdog reads would flap
     the log. Seen again at the next run, it is a pattern."""
@@ -831,6 +851,22 @@ def test_positions_booked_without_a_fill_check_in_the_last_day_are_counted(resul
         (hc.OK, "2 rules on 11 sleeves, 15 open (cycle 1 min ago)")]
     _ledger(world.path("paper_sleeves.jsonl"), [r for r in rows if r["depth"] is not None])
     assert [st for st, _ in _sleeves(world, results, TODAYS_SLEEVE_HEARTBEAT)] == [hc.OK]
+
+
+def test_an_unexpected_sleeve_ledger_row_costs_one_warning_not_the_check(results, world):
+    """The ledger ANALYSIS sits inside the same guard as the ledger load: a row the
+    analysis cannot handle (here a rule name that is a list - unhashable) is one 'sleeve
+    ledger not checked' WARN, and the heartbeat verdict is still given. Outside the
+    guard it raised out of check_sleeve_paper and the line was lost."""
+    now = world.now
+    _registry(world, "HOURLY_FAV")
+    rows = _opens("HOURLY_FAV", [now - 2 * HOUR])
+    rows.append(dict(rows[0], rule=["HOURLY_FAV"], ticker="ODD-1"))
+    _ledger(world.path("paper_sleeves.jsonl"), rows)
+    said = _sleeves(world, results, TODAYS_SLEEVE_HEARTBEAT)
+    assert [st for st, _ in said] == [hc.WARN, hc.OK], said
+    assert said[0][1].startswith("sleeve ledger not checked: TypeError"), said[0][1]
+    assert said[1][1] == "2 rules on 11 sleeves, 15 open (cycle 1 min ago)"
 
 
 # ── overdue positions: open long after their market closed ────────────────────
@@ -1310,3 +1346,297 @@ def test_the_lock_probe_tells_a_held_lock_from_a_free_one(tmp_path, monkeypatch)
                          msvcrt_mod=FakeMsvcrt(errno.EACCES)) is True
     assert hc._lock_held("paper_trader", windows=True,
                          msvcrt_mod=FakeMsvcrt(errno.ENOLCK)) is None
+
+
+# ── the collector log is read as its tail (news-health#4) ─────────────────────
+
+def _obs(series, t, **kw):
+    return dict({"t": "obs", "ts": _iso(t), "series": series,
+                 "ticker": f"{series}-{int(t)}", "yes_ask": 0.5, "no_ask": 0.52,
+                 "yes_bid": 0.48, "no_bid": 0.5, "spot": 100.0, "strike": 100.0,
+                 "book": {"yes": [[0.5, 10]]}}, **kw)
+
+
+def _collector(world, monkeypatch, days=6.0, step_min=10.0, skip=None):
+    """A collector log of two series, one row each every `step_min`, ending now; `skip`
+    = (series, from_h, to_h ago) leaves a hole in one series (or both, series None)."""
+    rows, t = [], world.now - days * DAY
+    while t <= world.now:
+        for s in ("KXBTC15M", "KXETH15M"):
+            h = (world.now - t) / HOUR
+            if skip and (skip[0] in (None, s)) and skip[2] >= h > skip[1]:
+                continue
+            rows.append(_obs(s, t))
+        t += step_min * 60
+    p = _ledger(world.path("stage0_crypto.jsonl"), rows)
+    import diagnostics as dg
+    monkeypatch.setattr(dg, "STAGE0", p)
+    monkeypatch.setattr(dg, "LEDGER", world.path("paper_crypto15.jsonl"))
+    monkeypatch.setattr(dg, "SLEEVE_LEDGER", world.path("paper_sleeves.jsonl"))
+    return p, rows
+
+
+def _model_fails(results):
+    return [m.split(":")[0] for st, sec, m in results if sec == "model" and st == hc.FAIL]
+
+
+def test_the_model_check_never_parses_the_whole_collector_log(results, world, monkeypatch):
+    """news-health#4: diagnostics._load turned every row of the collector log into a dict
+    every 15 minutes (8-10 s and 1.2 GB on the host, MemoryError under a 1 GB cap) to
+    judge its last 24 hours. Now only a tail reaching 48 h back is parsed - and only once
+    for [depth] and [model] together."""
+    import diagnostics as dg
+    _, rows = _collector(world, monkeypatch, days=6.0)
+    monkeypatch.setattr(hc, "STAGE0_TAIL_START", 20_000)
+    loaded, parsed = [], []
+    real_load, real_parse = dg._load, getattr(hc, "_parse_rows", None)
+    monkeypatch.setattr(dg, "_load", lambda p: loaded.append(Path(p)) or real_load(p))
+    if real_parse:
+        monkeypatch.setattr(hc, "_parse_rows",
+                            lambda lines: parsed.append(1) or real_parse(lines))
+    hc.check_depth_coverage()
+    hc.check_model_integrity()
+    assert hc.STAGE0_LOG not in loaded, "the whole collector log was parsed"
+    assert _model_fails(results) == []
+    tail = hc._stage0_tail()
+    span_h = (_epoch_of(tail[-1]) - _epoch_of(tail[0])) / HOUR
+    assert 48 <= span_h < 96 and len(tail) < len(rows) / 2, (span_h, len(tail))
+    assert len(parsed) <= 4                       # 20 kB, 40, 80, ...: one growth, once
+
+
+def test_the_tail_still_sees_every_alarm_the_full_read_raised(results, world, monkeypatch):
+    """The verifier's one difference: ONE series missing for 12 days and back 23 h ago
+    while the other kept running. Its last row before the hole lies before the tail, so
+    D2 saw no hole; the tail now fetches that row. A series that is merely new is not a
+    hole, and a hole that closed more than a day ago is history, as in the full read."""
+    import diagnostics as dg
+    monkeypatch.setattr(hc, "STAGE0_TAIL_START", 20_000)
+
+    def verdicts(**kw):
+        _collector(world, monkeypatch, days=16.0, **kw)
+        results.clear()
+        hc.check_model_integrity()
+        full = [n for n, ok, _ in dg.run_all(dg._load(hc.STAGE0_LOG), []) if not ok]
+        return _model_fails(results), full
+
+    mine, full = verdicts(skip=("KXETH15M", 23, 23 + 288))
+    assert mine == full == ["D2 collector gaps"], (mine, full)
+    assert any("KXETH15M 288.2h hole" in m for st, _, m in results if st == hc.FAIL), results
+    assert verdicts(skip=(None, 23, 23 + 288)) == (["D2 collector gaps"],) * 2
+    assert verdicts(skip=("KXETH15M", 30, 30 + 288)) == ([], [])     # history only
+    assert verdicts(skip=("KXETH15M", 23, 16 * 24 + 1)) == ([], [])  # a NEW series
+
+
+def test_a_late_close_is_checked_against_a_collector_settle_older_than_the_tail(
+        results, world, monkeypatch):
+    """A stranded position settled by direct lookup after a long outage: its close is
+    written NOW, for a market the collector settled 10 days ago. The full read checks
+    the close against that settle (C2); the tail must reach back to the position's open
+    or the contradiction below would pass silently."""
+    import diagnostics as dg
+    monkeypatch.setattr(hc, "STAGE0_TAIL_START", 20_000)
+    p, rows = _collector(world, monkeypatch, days=12.0)
+    t_open = world.now - 10 * DAY
+    tk = "KXBTC15M-STRANDED"
+    settle = {"t": "settle", "ts": _iso(t_open + 900), "series": "KXBTC15M",
+              "ticker": tk, "result": "no"}
+    i = next(k for k, r in enumerate(rows) if _epoch_of(r) > t_open + 900)
+    rows.insert(i, settle)
+    _ledger(p, rows)
+    ledger = [{"t": "open", "ticker": tk, "rule": "H1_settlement_lag", "side": "yes",
+               "price": 0.9, "contracts": 10, "fee": 0.07, "ts": _iso(t_open)},
+              {"t": "close", "ticker": tk, "rule": "H1_settlement_lag", "side": "yes",
+               "price": 0.9, "result": "yes", "won": True, "pnl": 0.93,
+               "via": "market_lookup", "ts": _iso(world.now - 60)}]
+    _ledger(dg.LEDGER, ledger)
+    full = [n for n, ok, _ in dg.run_all(dg._load(p), dg._load(dg.LEDGER)) if not ok]
+    assert "C2 ledger field identity" in full
+    hc.check_model_integrity()
+    assert "C2 ledger field identity" in _model_fails(results), results
+
+
+def test_a_collector_log_replaced_between_two_reads_is_read_afresh(results, world,
+                                                                  monkeypatch):
+    """The collector now replaces its log once a day (rows past 30 days go to
+    data/archive). Every read is one open + read + close; a tail grown across the
+    replace simply reads the new, shorter file, and the byte search for a row before
+    the tail gives up on a file that is no longer the one it read."""
+    p, rows = _collector(world, monkeypatch, days=6.0)
+    monkeypatch.setattr(hc, "STAGE0_TAIL_START", 20_000)
+    real = hc._read_tail
+    calls = []
+
+    def replace_after_first(path, n):
+        got = real(path, n)
+        if not calls:                             # rotation lands between two attempts
+            short = path.with_name("rotated.tmp")
+            _ledger(short, rows[-50:])
+            os.replace(short, path)
+        calls.append(n)
+        return got
+    monkeypatch.setattr(hc, "_read_tail", replace_after_first)
+    tail = hc._stage0_tail()
+    assert len(calls) == 2 and tail == rows[-50:]
+    assert hc._last_obs_before(p, 10, b"not these bytes", __import__("re").compile(b"x")) is None
+    monkeypatch.setattr(hc, "_read_tail", real)
+    p.unlink()                                    # gone between two runs: nothing, no error
+    assert hc._stage0_tail() == []
+
+
+def test_the_data_line_reports_the_collector_log_size_not_a_row_count(results, world):
+    """Counting rows read the whole log a second time; its size says as much."""
+    world.write("stage0_crypto.jsonl", "x" * 2_500_000 + "\n", age_min=0.5)
+    hc.check_data_flow()
+    (msg,) = [m for st, sec, m in results if sec == "data" and m.startswith("stage0")]
+    assert msg == "stage0 fresh (0.5 min, 2.5 MB)", msg
+
+
+# ── [api]: a snapshot rebuild that is stuck or failing (dashboards#3) ──────────
+
+PANELS = {k: {"rows": 1} for k in ("live", "paper", "cron", "stage0", "shadow", "trading",
+                                   "paper_crypto", "account")}
+
+
+def _api(world, monkeypatch, results, body):
+    monkeypatch.setattr(hc, "_listening", lambda port, host="127.0.0.1": True)
+    monkeypatch.setattr(hc, "_fetch_api", lambda: body)
+    results.clear()
+    hc.check_api()
+    return _said(results, "api")
+
+
+def test_a_dashboard_on_older_code_is_judged_as_before(results, world, monkeypatch):
+    """Shared contract: a dashboard not restarted since the pull sends neither key -
+    unknown, never a fault."""
+    body = dict(PANELS, ts="2026-11-25T11:59:00+00:00", age_s=5400.0)
+    assert [st for st, _ in _api(world, monkeypatch, results, body)] == [hc.OK]
+    idle = dict(body, rebuild_started=None, last_rebuild_error=None)
+    assert [st for st, _ in _api(world, monkeypatch, results, idle)] == [hc.OK]
+
+
+def test_a_snapshot_rebuild_that_hangs_is_named(results, world, monkeypatch):
+    """dashboards#3: a frozen snapshot served behind HTTP 200 read '[OK] api: /api/all
+    healthy' at 90 minutes old. A rebuild still running long after it should have
+    finished is the frozen page's own signature."""
+    def started(min_ago):
+        return dict(PANELS, rebuild_started=_iso(world.now - min_ago * 60),
+                    last_rebuild_error=None)
+    assert [st for st, _ in _api(world, monkeypatch, results, started(0.2))] == [hc.OK]
+    ((st, msg),) = _api(world, monkeypatch, results, started(5))
+    assert st == hc.WARN and "running for 5 min" in msg
+    ((st, msg),) = _api(world, monkeypatch, results, started(40))
+    assert st == hc.FAIL and "running for 40 min" in msg and "stuck" in msg
+
+
+def test_a_rebuild_that_keeps_failing_fails_at_the_second_run(results, world, monkeypatch):
+    """One failed rebuild is a WARN (the next request retries); still failing at the next
+    run means the page's numbers are frozen."""
+    body = dict(PANELS, rebuild_started=None, last_rebuild_error=(
+        "the snapshot rebuild could not start - RuntimeError: can't start new thread"))
+    hc._begin_run()
+    ((st, msg),) = _api(world, monkeypatch, results, body)
+    assert st == hc.WARN and "can't start new thread" in msg
+    world.next_run(15)
+    ((st, msg),) = _api(world, monkeypatch, results, body)
+    assert st == hc.FAIL and "frozen" in msg
+    world.next_run(15)                            # recovered: no finding, count restarts
+    assert [st for st, _ in _api(world, monkeypatch, results, dict(PANELS))] == [hc.OK]
+    world.next_run(15)
+    assert [st for st, _ in _api(world, monkeypatch, results, body)] == [hc.WARN]
+    # still warming because the first build failed: both are said
+    warming = {"warming": {"error": "no snapshot yet - " + body["last_rebuild_error"]},
+               "ts": "x", **body}
+    world.next_run(15)
+    said = _api(world, monkeypatch, results, warming)
+    assert [st for st, _ in said] == [hc.FAIL, hc.WARN], said
+
+
+def test_the_rebuild_keys_are_read_from_the_real_dashboard_body(results, world, monkeypatch):
+    """The key names are the dashboard's own: its _all_payload builds the body here."""
+    import time as _time
+    import lib.kalshi_dashboard as kd
+    monkeypatch.setattr(kd, "_ALL", {"payload": dict(PANELS), "t": _time.monotonic(),
+                                     "busy": False, "thread": None, "started": None,
+                                     "error": "the snapshot rebuild raised OSError: x"})
+    said = _api(world, monkeypatch, results, kd._all_payload(wait_s=0))
+    assert [st for st, _ in said] == [hc.WARN] and "rebuild is failing" in said[0][1]
+
+
+# ── [sleeves]: fill checks that keep failing (sleeve trader VERSION 3) ─────────
+
+def test_fill_checks_failing_every_cycle_is_a_failure(results, world):
+    """Owner decision A: the sleeve fill gate now SKIPS a candidate whose order-book
+    lookup failed. Lookups that fail every cycle therefore leave the trader cycling with
+    a clean heartbeat and entering nothing - the trader counts it, the watchdog FAILs at
+    a streak of five cycles."""
+    v3 = dict(NEW_SLEEVE_HEARTBEAT, version=3, depth_errors=0, depth_error_streak=0)
+    assert _sleeves(world, results, v3) == [
+        (hc.OK, "2 rules on 11 sleeves, 15 open (cycle 1 min ago)")]
+    said = _sleeves(world, results, dict(v3, depth_errors=4, depth_error_streak=4))
+    assert hc.FAIL not in [st for st, _ in said]
+    said = _sleeves(world, results, dict(v3, depth_errors=6, depth_error_streak=5))
+    assert [st for st, _ in said] == [hc.FAIL], said
+    assert "every fill check has failed for 5 cycles in a row (6 candidate(s) skipped" \
+        in said[0][1] and "entering NOTHING" in said[0][1]
+
+
+def test_failed_fill_checks_warn_when_seen_on_two_runs(results, world):
+    """Some checks failing (others succeeding) is lost entries, not an outage: a WARN once
+    it is seen at two runs in a row - one bad cycle in seven must not flap the log."""
+    some = dict(NEW_SLEEVE_HEARTBEAT, version=3, depth_errors=2, depth_error_streak=0)
+    hc._begin_run()
+    assert [st for st, _ in _sleeves(world, results, some)] == [hc.OK]
+    world.next_run(15)
+    said = _sleeves(world, results, some)
+    assert [st for st, _ in said] == [hc.WARN, hc.OK], said
+    assert said[0][1].startswith("fill checks are failing: 2 candidate(s) skipped")
+    world.next_run(15)
+    assert [st for st, _ in _sleeves(world, results, dict(some, depth_errors=0))] == [hc.OK]
+    world.next_run(15)
+    assert [st for st, _ in _sleeves(world, results, some)] == [hc.OK]   # count restarted
+
+
+# ── owner decision E: retired tasks and pages ─────────────────────────────────
+
+def test_a_retired_task_still_registered_is_a_note_never_a_fault(results, windows):
+    """PolybotHermes is no longer installed. A host that registered it before is told
+    how to remove it - an OK line, never a FAIL or a repair - and a host without it hears
+    nothing."""
+    sched = windows(FakeScheduler(dict(ALL_RUNNING, PolybotNews="Ready",
+                                       PolybotHermes="Ready")))
+    hc.check_tasks(repair=True)
+    assert _by_status(results, hc.FAIL) == [] and _by_status(results, hc.WARN) == []
+    assert "PolybotHermes is retired ('Ready') - re-run install_autostart.ps1 to remove it" \
+        in _by_status(results, hc.OK)
+    assert sched.sent == []                       # nothing started, stopped or removed
+    assert "PolybotHermes" not in hc.TASKS
+
+    results.clear()
+    windows(FakeScheduler(dict(ALL_RUNNING, PolybotNews="Ready")))
+    hc.check_tasks(repair=True)
+    assert not [m for m in _by_status(results, hc.OK) if "retired" in m]
+
+
+def test_the_installer_registers_exactly_what_the_watchdog_expects():
+    """install_autostart.ps1 and healthcheck.TASKS must agree: the long-running bots the
+    watchdog judges, plus the two run-and-exit tasks - and PolybotHermes is removed, not
+    registered. The weather page (5154) is gone from what the installer advertises."""
+    import re
+    ps1 = (ROOT / "scripts" / "windows" / "install_autostart.ps1").read_text(encoding="utf-8")
+    block = ps1[ps1.index("$tasks = @("):ps1.index("\n$retired = @(")]
+    names = re.findall(r'Name = "(\w+)"', block)
+    assert sorted(names) == sorted(hc.TASKS + [hc.NEWS_TASK, "PolybotHealth"]), names
+    assert re.search(r'\$retired = @\("PolybotHermes"\)', ps1)
+    assert "Unregister-ScheduledTask -TaskName $name" in ps1
+    assert ps1.index("Remove-Retired\n\n# find the python") > 0   # runs on every install
+    assert "5154" not in ps1
+    limits = dict(re.findall(r'Name = "(\w+)";[^}]*?LimitMin = (\d+)', block))
+    assert limits == {"PolybotHealth": "10", "PolybotNews": "20"}   # news-health#3
+
+
+def test_the_retired_trend_snapshot_is_no_longer_judged(results, world):
+    """The collector no longer writes the hourly trend snapshot (stage0_history.jsonl):
+    its absence is not 'no trend snapshots yet', and the file is not counted."""
+    world.write("stage0_crypto.jsonl", "{}\n", age_min=0.5)
+    hc.check_data_flow()
+    assert not [m for st, sec, m in results if "trend" in m]

@@ -27,7 +27,7 @@ Four independent votes, recomputed hourly (`PolybotNews` scheduled task):
 |---|---|---|
 | calendar | `config/news_calendar.yaml` (you maintain it) | a `high`-impact release today (ET); otherwise it abstains — an unlisted day is not evidence of calm, so the calendar can only add caution |
 | headlines | the curated macro + markets + crypto feeds | risk density > 2× its own trailing 14-day median (and score ≥ 6). It abstains for its whole first week (no baseline yet) and on a partial sweep: fewer than 75% of the usual feeds or headlines |
-| volatility | the collector's own spot data — no network | 6h realized vol ≥ 1.5× its trailing 14-day median |
+| volatility | the collector's own spot data — no network | 6h realized vol ≥ 1.5× its trailing 14-day median. It abstains ("spot data N min old") when its newest usable 1-minute return is more than 30 min old (since agent v2, 2026-11-25) |
 | ai (optional) | Claude reads the top risk headlines + calendar + vol | it says so, with reasons (structured output). At most one billed call per 6h: a vote is reused that long, and after a billed failure it abstains for 6h instead of retrying hourly |
 
 **Any cautious vote wins; nothing can remove caution.** That makes the agent robust to
@@ -37,6 +37,20 @@ unlock full size on a day another layer flagged. **GOOD needs a live layer to sa
 (headlines, volatility, or a freshly made AI call): the calendar can't, and neither can
 an AI vote carried over from an earlier hour. If no live layer votes, the regime is
 **unknown**, sized like cautious.
+
+**Agent v2 (2026-11-25, owner decision C, audit news-health#6).** The volatility layer
+needed 120 returns somewhere in its six hour-buckets and never checked how old the
+newest one was: with the collector silent for up to 3.8 h it still voted GOOD, and a run
+with every feed down recorded GOOD at full size on that vote alone. Now spot data more
+than 30 min old is no vote, so in the hours after the collector stops (or through an
+exchange pause, when it writes no rows) the regime is whatever the other layers say, or
+UNKNOWN at half size. Nothing else changed: the thresholds are as registered, and the
+per-observation estimator is kept (the 60/dt weighting was considered and left out).
+Regime rows carry `"v": 2` from this version on; rows with `"v": 1` were written before
+it. Paper trades are unaffected - only the regime stamp on entries in such hours can
+differ. **On the host:** after `git pull`, the next hourly run writes v2 rows; look for
+`spot data ... min old` in `py scripts\news_agent.py run` output during a collector
+outage.
 
 Thresholds are frozen as of today (pre-registered, never tuned). The headline layer
 judges against its *own* history, so it abstains for its whole first week rather than
@@ -66,6 +80,17 @@ After a billed failure (a refusal, a truncated or unusable answer) the AI abstai
 on war and violence headline days, which is exactly when they would repeat. Failures
 that cost nothing (network down, no key or model set) are simply tried again the next
 hour.
+
+**Every run ends (2026-11-25, audit news-health#3).** A feed that trickled a byte every
+few seconds never tripped the per-read timeout and held the hourly run for good; the
+task (IgnoreNew) then skipped every later start and every paper entry was stamped
+`unknown`. Now a feed still downloading 30 s after its request began counts as failed,
+like any dead feed; after 10 min the sweep stops fetching and the remaining feeds count
+as failed; and `news_agent.py run` ends itself after 15 min (exit code 3, no row that
+hour). `install_autostart.ps1` gives PolybotNews a 20-minute task limit (PolybotHealth
+10). A healthy feed answers in 1-2 s, so no healthy run changes; only a feed still
+downloading at 30 s is now counted as failed instead of hanging the run. **On the
+host:** re-run `install_autostart.ps1` once to apply the limits.
 
 **Keep `config/news_calendar.yaml` current**, from the Fed's FOMC calendar and the BLS
 release schedule. It is the one input the agent cannot discover for itself. Anything

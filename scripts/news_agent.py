@@ -52,7 +52,33 @@ VERDICT_PATH = Path(os.environ.get("NEWS_VERDICT_FILE")
 
 # ── run / status ──────────────────────────────────────────────────────────────
 
+RUN_DEADLINE_EXIT = 3
+
+
+def arm_run_deadline(seconds: float = nr.RUN_DEADLINE_S, exit_fn=os._exit, err=None):
+    """End this process `seconds` from now, whatever it is doing (news-health#3). The
+    hourly task runs with IgnoreNew, so ONE run that never ends - a feed trickling bytes,
+    a call that never returns - used to stop the agent for good: every later start was
+    skipped and every paper entry was stamped 'unknown'. Task Scheduler's own time limit
+    does not apply to a run started on demand, so the limit lives in the process too.
+    A daemon timer: a run that finishes in time exits normally and the timer goes with
+    it. Exit code RUN_DEADLINE_EXIT, so the task's 'last run result' shows it."""
+    import threading
+
+    def fire():
+        try:
+            print(f"news_agent: run still going after {seconds:g} s - ended by its "
+                  f"deadline (no regime row this hour)", file=err or sys.stderr, flush=True)
+        finally:
+            exit_fn(RUN_DEADLINE_EXIT)
+    t = threading.Timer(seconds, fire)
+    t.daemon = True
+    t.start()
+    return t
+
+
 def cmd_run(quiet: bool, no_ai: bool) -> int:
+    arm_run_deadline()
     try:
         from lib.envload import load_env
         load_env()                      # the AI vote reads ANTHROPIC_API_KEY from .env
