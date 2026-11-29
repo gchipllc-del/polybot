@@ -322,9 +322,11 @@ is affected):
   minutes the IEM archive filled in late are picked up, and prints one line per station
   (`downloaded`, `topped up` or `up to date`, plus a `[note]` while the archive still ends
   before the newest settlement). Before, a re-run made no download and printed nothing,
-  so the 30-minute rows silently stopped growing at the first download. `stations
-  --refresh` downloads every station whole again (the only way to refill a gap the
-  archive filled long after the fact - e.g. the 57 'no reading' events above).
+  so the 30-minute rows silently stopped growing at the first download. A plain
+  `stations` re-run is what fills most of the 57 'no reading' events above (about 40 come
+  from the archive lagging at the newest end of a file); the other 17 are the first event
+  of a run and nothing can fill them. `stations --refresh` downloads every station whole
+  again - needed only for a gap the archive filled in the MIDDLE of a file.
 - `report` reads each series' station files once instead of three times: about 65 s ->
   13 s on today's history (2.8M one-minute rows), 106 s -> 18 s at mid-January size;
   the report text is identical.
