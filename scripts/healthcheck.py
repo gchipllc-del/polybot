@@ -1311,7 +1311,18 @@ def _settles_from(dg, ledger: list[dict]) -> float | None:
         return None
     start = dg._recent_start(ledger)
     t = _epoch(ledger[start].get("ts")) if start < len(ledger) else None
-    return None if t is None else t - 6 * 3600.0
+    if t is None:
+        return None
+    # A close written NOW for a market whose window ended days ago (the per-market
+    # settlement of a position stranded by a long outage) is checked against a collector
+    # settle as old as that market: reach back to the open of every recent close.
+    late = {(r.get("ticker"), r.get("rule")) for r in ledger[start:] if r.get("t") == "close"}
+    for r in ledger[:start]:
+        if r.get("t") == "open" and (r.get("ticker"), r.get("rule")) in late:
+            o = _epoch(r.get("ts"))
+            if o is not None and o < t:
+                t = o
+    return t - 6 * 3600.0
 
 
 def check_model_integrity() -> None:

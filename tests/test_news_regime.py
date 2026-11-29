@@ -766,6 +766,23 @@ def test_the_run_ends_itself_at_its_deadline():
     assert nr.SWEEP_DEADLINE_S + 2 * 120 < nr.RUN_DEADLINE_S   # sweep + the AI's worst case
 
 
+def test_run_arms_its_deadline_before_doing_anything(monkeypatch):
+    """The deadline is the only limit on a run started on demand; `run` must arm it
+    before it loads .env or touches a feed."""
+    order = []
+    monkeypatch.setattr(na, "arm_run_deadline", lambda *a, **k: order.append("deadline"))
+
+    def run_once(**kw):
+        order.append("run")
+        raise RuntimeError("stop here")
+    monkeypatch.setattr(nr, "run_once", run_once)
+    import lib.envload as envload
+    monkeypatch.setattr(envload, "load_env", lambda *a, **k: order.append("env"))
+    with pytest.raises(RuntimeError):
+        na.cmd_run(quiet=True, no_ai=True)
+    assert order[0] == "deadline" and "run" in order, order
+
+
 def test_a_regime_row_is_never_glued_onto_a_torn_line(tmp_path):
     """A run ended mid-write leaves a line without its newline; the next hour's row used
     to be appended onto it, and both were lost to every reader."""

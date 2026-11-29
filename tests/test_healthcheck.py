@@ -1427,6 +1427,34 @@ def test_the_tail_still_sees_every_alarm_the_full_read_raised(results, world, mo
     assert verdicts(skip=("KXETH15M", 23, 16 * 24 + 1)) == ([], [])  # a NEW series
 
 
+def test_a_late_close_is_checked_against_a_collector_settle_older_than_the_tail(
+        results, world, monkeypatch):
+    """A stranded position settled by direct lookup after a long outage: its close is
+    written NOW, for a market the collector settled 10 days ago. The full read checks
+    the close against that settle (C2); the tail must reach back to the position's open
+    or the contradiction below would pass silently."""
+    import diagnostics as dg
+    monkeypatch.setattr(hc, "STAGE0_TAIL_START", 20_000)
+    p, rows = _collector(world, monkeypatch, days=12.0)
+    t_open = world.now - 10 * DAY
+    tk = "KXBTC15M-STRANDED"
+    settle = {"t": "settle", "ts": _iso(t_open + 900), "series": "KXBTC15M",
+              "ticker": tk, "result": "no"}
+    i = next(k for k, r in enumerate(rows) if _epoch_of(r) > t_open + 900)
+    rows.insert(i, settle)
+    _ledger(p, rows)
+    ledger = [{"t": "open", "ticker": tk, "rule": "H1_settlement_lag", "side": "yes",
+               "price": 0.9, "contracts": 10, "fee": 0.07, "ts": _iso(t_open)},
+              {"t": "close", "ticker": tk, "rule": "H1_settlement_lag", "side": "yes",
+               "price": 0.9, "result": "yes", "won": True, "pnl": 0.93,
+               "via": "market_lookup", "ts": _iso(world.now - 60)}]
+    _ledger(dg.LEDGER, ledger)
+    full = [n for n, ok, _ in dg.run_all(dg._load(p), dg._load(dg.LEDGER)) if not ok]
+    assert "C2 ledger field identity" in full
+    hc.check_model_integrity()
+    assert "C2 ledger field identity" in _model_fails(results), results
+
+
 def test_a_collector_log_replaced_between_two_reads_is_read_afresh(results, world,
                                                                   monkeypatch):
     """The collector now replaces its log once a day (rows past 30 days go to
