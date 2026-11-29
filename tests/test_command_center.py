@@ -920,6 +920,23 @@ def test_while_the_page_is_open_a_changed_ledger_is_rescored_without_waiting_for
     assert len(calls) == 1
 
 
+def test_the_first_look_after_an_idle_page_waits_for_the_fresh_rules(tmp_path, monkeypatch):
+    """With the page closed the watcher idles, so the latest block can be hours behind
+    the ledgers. The first request after that waits (up to its wait) for the rebuild it
+    starts instead of showing the old rules; polls while the page is open never wait."""
+    _isolate(tmp_path, monkeypatch)
+    _nothing_scored_yet(monkeypatch)
+    _crypto_ledger(cc.CRYPTO_LEDGER, rules=1, n=5)
+    cc.build_payload()
+    _settled()
+    _append_close(904)
+    monkeypatch.setitem(cc._CACHE, "asked", time.monotonic() - cc.WATCH_IDLE_S - 1)
+    monkeypatch.setitem(cc._CACHE, "t", time.monotonic() - cc.SERVE_MAX_AGE_S - 1)
+    calls = _counting_scored(monkeypatch, delay=0.3)
+    p = cc.build_payload()
+    assert len(calls) == 1 and p["rules"][0]["all"]["n"] == 6 and p["errors"] == []
+
+
 def test_a_build_that_cannot_start_a_thread_says_so_and_is_tried_again(tmp_path,
                                                                        monkeypatch):
     import threading

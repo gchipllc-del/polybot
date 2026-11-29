@@ -642,6 +642,8 @@ SCORE_MAX_AGE_S = 600.0
 FIRST_WAIT_S = 6.0
 WATCH_EVERY_S = 15.0
 WATCH_IDLE_S = 300.0
+SERVE_MAX_AGE_S = 60.0   # an older block is served only if a fresh build cannot finish
+                         # within the request's wait (first look after an idle page)
 _CACHE: dict = {"t": 0.0,          # monotonic time the latest build ended
                 "payload": None,   # the latest build: {"block", "error", "at"}, or None
                 "sig": None,       # the inputs it was built from
@@ -710,7 +712,9 @@ def _stale(sig: tuple) -> bool:
 
 def _latest_scored(wait_s: float) -> tuple[dict | None, str | None]:
     """(the latest build, why there is none). Starts a background build when an input
-    changed; waits (up to wait_s) only while there has never been a build."""
+    changed; waits (up to wait_s) while there has never been a build, or while the
+    latest one is older than SERVE_MAX_AGE_S and a rebuild is running (the first look
+    after the page sat closed: the watcher was idle and the ledgers moved on)."""
     sig = _score_inputs()
     deadline = time.monotonic() + wait_s
     why = None
@@ -720,7 +724,8 @@ def _latest_scored(wait_s: float) -> tuple[dict | None, str | None]:
             if _stale(sig) and not _scoring():
                 why = _start_scoring() or why
             last, busy = _CACHE["payload"], _scoring()
-        if last is not None or not busy or time.monotonic() >= deadline:
+            fresh = last is not None and time.monotonic() - _CACHE["t"] < SERVE_MAX_AGE_S
+        if fresh or not busy or time.monotonic() >= deadline:
             return last, (why or ("the first scoring is still running - refresh in a few "
                                   "seconds" if last is None else None))
         time.sleep(0.02)
@@ -1094,7 +1099,7 @@ function renderNotices() {
     txt.appendChild(el("strong", {}, PANEL[e.panel] || e.panel));
     let said = " · " + e.error;
     if (e.panel === "rules")           // the scored block: the last good one, or nothing yet
-      said += DATA.scored_at ? ` · showing the last good values, scored ${DATA.scored_at.slice(11, 19)}Z`
+      said += DATA.scored_at ? ` · showing the last good values, scored ${DATA.scored_at.slice(5, 10)} ${DATA.scored_at.slice(11, 19)}Z`
                              : " · nothing has been scored yet";
     txt.appendChild(document.createTextNode(said));
     chip.appendChild(txt);
@@ -1471,7 +1476,7 @@ function render() {
   live.appendChild(icon("dash", "var(--neutral-cell)"));
   live.appendChild(document.createTextNode(`Live money ${DATA.live_money} - paper only`));
   // the rules are scored in the background when a ledger changes: say when, in words
-  const scored = DATA.scored_at ? ` · rules scored ${DATA.scored_at.slice(11, 19)}Z` : "";
+  const scored = DATA.scored_at ? ` · rules scored ${DATA.scored_at.slice(5, 10)} ${DATA.scored_at.slice(11, 19)}Z` : "";
   document.getElementById("gen").textContent = `updated ${DATA.generated.slice(11, 19)}Z${scored} · refreshes every minute`;
   renderNotices(); renderKpis(); renderTraders(); renderEquity(); renderRules(); renderRegime();
   renderHealth(); renderNoms();
