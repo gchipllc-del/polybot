@@ -967,17 +967,20 @@ def _selftest() -> int:
 
     # rotation: rows older than ROTATE_KEEP_DAYS go to a verified monthly archive, the
     # live file keeps the rest, and the two reassemble to the original byte for byte
-    with tempfile.TemporaryDirectory() as td:
-        lp = Path(td) / "s0.jsonl"
-        rows = [json.dumps({"t": "obs", "ts": (now - timedelta(days=d)).isoformat()})
-                for d in (45, 40, 31, 29, 1)]
-        lp.write_text("\n".join(rows) + "\n", encoding="utf-8")
-        original = lp.read_bytes()
-        r = rotate_log(path=lp, now=now)
-        assert r == {"moved": 3, "months": ["2026-06", "2026-07"]}, r
-        assert lp.read_bytes() == ("\n".join(rows[3:]) + "\n").encode()
-        assert reassemble(Path(td) / "full.jsonl", path=lp) == 5
-        assert (Path(td) / "full.jsonl").read_bytes() == original
+    # - for LF rows and for the CRLF rows older Windows runs wrote in text mode. (Bytes,
+    # not write_text: text mode on Windows would turn the fixture's \n into \r\n.)
+    for eol in (b"\n", b"\r\n"):
+        with tempfile.TemporaryDirectory() as td:
+            lp = Path(td) / "s0.jsonl"
+            rows = [json.dumps({"t": "obs", "ts": (now - timedelta(days=d)).isoformat()})
+                    .encode() for d in (45, 40, 31, 29, 1)]
+            original = eol.join(rows) + eol
+            lp.write_bytes(original)
+            r = rotate_log(path=lp, now=now)
+            assert r == {"moved": 3, "months": ["2026-06", "2026-07"]}, r
+            assert lp.read_bytes() == eol.join(rows[3:]) + eol
+            assert reassemble(Path(td) / "full.jsonl", path=lp) == 5
+            assert (Path(td) / "full.jsonl").read_bytes() == original
     print("selftest OK")
     return 0
 
