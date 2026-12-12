@@ -42,6 +42,9 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from lib.winproc import NO_WINDOW, console_python  # noqa: E402
 # Ports live in the 51xx block to stay clear of the openclaw wheel-trader dashboards
 # (5000/5050/5051/8080). Override per machine without code edits:
 #   POLYBOT_CRYPTO_DASH_PORT / POLYBOT_COMMAND_DASH_PORT / POLYBOT_DASH_HOST
@@ -74,7 +77,15 @@ def ensure_deps() -> None:
     except ImportError:
         pass
     print("first run on this machine — installing dashboard deps ...")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *DASH_DEPS])
+    # pip's progress and errors go where this process prints: the task log when it runs
+    # windowless (run_hidden), the console otherwise - never into a pipe nobody reads
+    out = sys.stdout if sys.stdout is not None and hasattr(sys.stdout, "fileno") else None
+    try:
+        out.fileno()
+    except Exception:  # noqa: BLE001 - no real file behind it
+        out = subprocess.DEVNULL
+    subprocess.check_call([console_python(), "-m", "pip", "install", "-q", *DASH_DEPS],
+                          creationflags=NO_WINDOW, stdout=out, stderr=subprocess.STDOUT)
 
 
 def load_env() -> None:
@@ -137,7 +148,7 @@ def _http_probe(host: str, port: int, timeout: float = 3.0):
 def _run(cmd: list[str], timeout: int = 15) -> str:
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                             cwd=str(ROOT))
+                             cwd=str(ROOT), creationflags=NO_WINDOW)
         return (out.stdout or out.stderr or "").strip()
     except Exception as e:  # noqa: BLE001
         return f"({type(e).__name__})"
@@ -361,7 +372,7 @@ def _stale_dashboards(ports, run=subprocess.run, windows: bool | None = None) ->
         return []
     try:
         out = run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True,
-                  timeout=20).stdout
+                  timeout=20, creationflags=NO_WINDOW).stdout
     except Exception:  # noqa: BLE001
         return []
     found = []
@@ -369,7 +380,8 @@ def _stale_dashboards(ports, run=subprocess.run, windows: bool | None = None) ->
         try:
             cmd = run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
                        f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"],
-                      capture_output=True, text=True, timeout=30).stdout.strip()
+                      capture_output=True, text=True, timeout=30,
+                      creationflags=NO_WINDOW).stdout.strip()
         except Exception:  # noqa: BLE001
             continue
         if "main.py" in cmd and any(c in cmd.split() for c in DASH_CMDS):
@@ -383,7 +395,8 @@ def _sweep_stale(run=subprocess.run, windows: bool | None = None) -> int:
     for pid, cmd in stale:
         print(f"  stopping a leftover dashboard from an earlier run: pid {pid} ({cmd[-60:]})")
         try:
-            run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=20)
+            run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=20,
+                creationflags=NO_WINDOW)
         except Exception:  # noqa: BLE001
             pass
     if stale:
@@ -419,7 +432,7 @@ def _stand_down() -> str | None:
     except AlreadyRunning as e:
         return (f"not starting: {e}. The dashboards are served by that copy. To run them "
                 f"here instead, stop it first (Stop-ScheduledTask PolybotDashboards, or "
-                f"close its window), then start this again.")
+                f"end that process), then start this again.")
     return None
 
 
@@ -501,6 +514,18 @@ def _supervise_once(procs: dict, spawn, now: float, say=print) -> None:
             st["fails"] = 0                       # stable for 10 min: reset backoff
 
 
+def _spawn_dashboard(name: str, cmd: str, port: int, env: dict, job, popen=None):
+    """One dashboard child: python.exe (never pythonw - it prints), no console window of
+    its own, output into logs/dash_<name>.log, adopted by the kill-on-close job."""
+    log = open(ROOT / "logs" / f"dash_{name}.log", "a", encoding="utf-8")
+    p = (popen or subprocess.Popen)(
+        [console_python(), str(ROOT / "main.py"), cmd, f"--port={port}"],
+        cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT, env=env,
+        creationflags=NO_WINDOW)
+    _adopt(job, p)
+    return p
+
+
 def main() -> int:
     if "--check" in sys.argv:
         return check()
@@ -521,12 +546,7 @@ def main() -> int:
     job = _kill_on_close_job()           # kept open for this process's whole life
 
     def spawn(name: str, cmd: str, port: int):
-        log = open(ROOT / "logs" / f"dash_{name}.log", "a", encoding="utf-8")
-        p = subprocess.Popen([sys.executable, str(ROOT / "main.py"), cmd, f"--port={port}"],
-                             cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT,
-                             env=child_env)
-        _adopt(job, p)
-        return p
+        return _spawn_dashboard(name, cmd, port, child_env, job)
 
     # Each dashboard is supervised ON ITS OWN. This used to stop every dashboard when
     # any one exited - harmless with two, but with three it meant a crash in a new page

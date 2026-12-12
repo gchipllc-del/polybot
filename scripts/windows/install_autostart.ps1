@@ -3,13 +3,20 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\windows\install_autostart.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\windows\install_autostart.ps1 -Uninstall
+#   powershell -ExecutionPolicy Bypass -File scripts\windows\install_autostart.ps1 -ShowWindows
 #
-# Registers the Scheduled Tasks below (current user, at logon, hidden window), e.g.:
-#   PolybotDashboards -> py scripts\run_dashboards.py     (crypto :5153, command center :5155)
-#   PolybotStage0     -> py scripts\stage0_collector.py collect
+# The tasks run WITHOUT a window: pythonw.exe starts scripts\windows\run_hidden.py, which
+# runs the bot and writes what it prints to logs\task_<TaskName>.log. -ShowWindows goes
+# back to one console window per task (py.exe), e.g. to watch a bot while debugging.
+#
+# Registers the Scheduled Tasks below (current user, at logon, no window), e.g.:
+#   PolybotDashboards -> scripts\run_dashboards.py     (crypto :5153, command center :5155)
+#   PolybotStage0     -> scripts\stage0_collector.py collect
 # and removes the retired ones ($retired) if an earlier run registered them.
-# Logs land in the repo's logs\ folder (each child writes its own log).
-param([switch]$Uninstall)
+# Logs land in the repo's logs\ folder: logs\task_<TaskName>.log per task, plus the
+# dashboards' own dash_*.log. The tasks run the pythonw.exe found at install time:
+# RE-RUN THIS SCRIPT after upgrading or reinstalling Python (3.12 -> 3.13 moves it).
+param([switch]$Uninstall, [switch]$ShowWindows)
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -66,11 +73,33 @@ $py = (Get-Command py -ErrorAction SilentlyContinue).Source
 if (-not $py) { $py = (Get-Command python -ErrorAction SilentlyContinue).Source }
 if (-not $py) { Write-Error "python not found on PATH"; exit 1 }
 
+# windowless: pythonw.exe beside the interpreter py.exe runs (no console window at all)
+$pyw = $null
+if (-not $ShowWindows) {
+    $exe = $null
+    try {
+        # a native command writing to stderr is a terminating error under EAP=Stop in 5.1
+        $ErrorActionPreference = "Continue"
+        $exe = (& $py -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1)
+    } catch { $exe = $null } finally { $ErrorActionPreference = "Stop" }
+    if ($exe) {
+        $cand = Join-Path (Split-Path -Parent $exe.Trim()) "pythonw.exe"
+        if (Test-Path $cand) { $pyw = $cand }
+    }
+    if (-not $pyw) { Write-Warning "pythonw.exe not found - the tasks will open console windows" }
+}
+
 Write-Host "repo   : $RepoRoot"
 Write-Host "python : $py"
+if ($pyw) { Write-Host "hidden : $pyw (output in logs\task_<TaskName>.log)" }
 
 foreach ($t in $tasks) {
-    $action = New-ScheduledTaskAction -Execute $py -Argument $t.Args -WorkingDirectory $RepoRoot
+    if ($pyw) {
+        $action = New-ScheduledTaskAction -Execute $pyw `
+            -Argument "scripts\windows\run_hidden.py $($t.Name) $($t.Args)" -WorkingDirectory $RepoRoot
+    } else {
+        $action = New-ScheduledTaskAction -Execute $py -Argument $t.Args -WorkingDirectory $RepoRoot
+    }
 
     # TWO triggers, because AtLogOn alone is not enough: the doctor caught every task
     # sitting in state "Ready" (i.e. dead) after a process exit, silently stopping data

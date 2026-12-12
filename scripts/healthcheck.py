@@ -47,6 +47,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from lib.winproc import NO_WINDOW, console_python  # noqa: E402
+
 IS_WIN = sys.platform.startswith("win")
 TASKS = ["PolybotDashboards", "PolybotStage0", "PolybotPaper", "PolybotSleeves"]
 NEWS_TASK = "PolybotNews"                # hourly, runs and exits: 'Ready' is its normal state
@@ -362,7 +364,8 @@ def _ps(cmd: str, timeout: int = 20) -> str:
         return ""
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-Command", cmd],
-                           capture_output=True, text=True, timeout=timeout)
+                           capture_output=True, text=True, timeout=timeout,
+                           creationflags=NO_WINDOW)
         return (r.stdout or "").strip()
     except Exception:  # noqa: BLE001
         return ""
@@ -564,8 +567,9 @@ def _state_after_start(task: str) -> str | None:
 
 
 def _by_hand(task: str) -> str:
-    return f"run it by hand to see why: py {TASK_CMD[task]}" if task in TASK_CMD else \
-        "start it by hand to see why"
+    log = f"logs\\task_{task}.log"
+    return (f"see why in {log} (or run it by hand: py {TASK_CMD[task]})" if task in TASK_CMD
+            else f"see why in {log}")
 
 
 def _running_task(t: str, repair: bool) -> None:
@@ -598,7 +602,8 @@ def _running_task(t: str, repair: bool) -> None:
                               f"does not hold the single-instance lock (it started before "
                               f"the lock existed), so a restart could leave two copies on "
                               f"one ledger. Once, by hand: Stop-ScheduledTask {t}; check "
-                              f"Task Manager for a leftover python.exe; Start-ScheduledTask {t}")
+                              f"Task Manager for a leftover python.exe or pythonw.exe; "
+                              f"Start-ScheduledTask {t}")
         return
     if lasted < CONFIRM_MIN:
         record(WARN, "tasks", f"{stalled} - it is restarted if nothing has been written by "
@@ -1697,8 +1702,9 @@ def check_selftests() -> None:
             "strategy_check.py"]
     for m in mods:
         try:
-            r = subprocess.run([sys.executable, str(ROOT / "scripts" / m), "selftest"],
-                               capture_output=True, text=True, timeout=90, cwd=str(ROOT))
+            r = subprocess.run([console_python(), str(ROOT / "scripts" / m), "selftest"],
+                               capture_output=True, text=True, timeout=90, cwd=str(ROOT),
+                               creationflags=NO_WINDOW)
             if r.returncode == 0:
                 record(OK, "selftest", f"{m} passes")
             else:
@@ -1721,7 +1727,9 @@ def check_disk() -> None:
         if mb > LOG_BLOAT_MB:
             big.append(f"{p.name} {mb:.0f}MB")
     if big:
-        record(WARN, "disk", f"large logs: {', '.join(big)} (safe to delete)")
+        record(WARN, "disk", f"large logs: {', '.join(big)} (safe to delete; a "
+                             f"task_*.log is in use - stop its task first, or it rolls "
+                             f"over by itself at 5 MB)")
     else:
         record(OK, "disk", "log sizes fine")
 
