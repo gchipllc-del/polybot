@@ -16,6 +16,7 @@
 kalshi-python>=0.3.0
 py-clob-client>=0.17.0
 requests>=2.31.0
+cryptography>=42.0         # Kalshi RSA-PSS request signing (lib/kalshi_auth.py) - the fill check needs it
 
 # --- AI / Forecasting ---
 anthropic>=0.40.0              # Claude LLM analyst
