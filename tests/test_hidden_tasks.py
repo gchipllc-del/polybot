@@ -167,3 +167,34 @@ def test_a_log_that_cannot_be_opened_goes_to_the_temp_folder(tmp_path, monkeypat
 
 def test_the_failure_hint_names_the_task_log():
     assert "logs\\task_PolybotSleeves.log" in hc._by_hand("PolybotSleeves")
+
+
+def test_the_installer_registers_the_alert_watcher_like_the_other_long_running_bots():
+    ps = (ROOT / "scripts" / "windows" / "install_autostart.ps1").read_text(encoding="utf-8")
+    assert '@{ Name = "PolybotAlerts";     Args = "scripts\\updown_alerts.py run" }' in ps
+    block = ps[ps.index("$tasks = @("):ps.index("\n$retired = @(")]
+    line = next(ln for ln in block.splitlines() if '"PolybotAlerts"' in ln)
+    assert "Every" not in line and "LimitMin" not in line     # no time limit: it runs for ever
+    assert "PolybotSleeves,PolybotAlerts,PolybotNews" in ps    # and the status hint names it
+    assert "py scripts\\updown_alerts.py signal" in ps and "setup-phone" in ps
+    assert (ROOT / "scripts" / "updown_alerts.py").exists()
+
+
+def test_the_doctor_lists_every_task_the_watchdog_knows():
+    """run_dashboards --doctor shows the scheduled tasks by name; a task missing from its
+    list simply never appears there, whatever state it is in."""
+    src = (ROOT / "scripts" / "run_dashboards.py").read_text(encoding="utf-8")
+    block = src[src.index('"Get-ScheduledTask '):src.index("-ErrorAction SilentlyContinue")]
+    for task in hc.TASKS:
+        assert task in block, f"{task} is not in the --doctor task list"
+
+
+def test_the_installer_is_plain_ascii():
+    """Windows PowerShell 5.1 reads a script without a byte-order mark in the PC's own
+    code page: one typographic dash in it is three stray characters there."""
+    raw = (ROOT / "scripts" / "windows" / "install_autostart.ps1").read_bytes()
+    assert all(b < 128 for b in raw), [i for i, b in enumerate(raw) if b >= 128][:5]
+
+
+def test_the_failure_hint_names_the_alert_task_log():
+    assert "logs\\task_PolybotAlerts.log" in hc._by_hand("PolybotAlerts")

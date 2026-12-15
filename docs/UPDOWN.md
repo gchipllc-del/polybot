@@ -369,3 +369,199 @@ window counts in the study. `fetch` writes `data/candles/` and `study` writes
   it this way.
 - Live money stays off until a forward rule earns EDGE: 100 or more events after
   registration and survival of the false-discovery correction across all forward rules.
+
+## The signal and the alerts (`scripts/updown_alerts.py`)
+
+Two things for the owner, built on the same model and the same functions as the rules
+above. Both only READ the market. Neither places an order, paper or real, and neither
+writes to a trader's ledger or to the rule registry.
+
+### "Up or down?" - the signal
+
+```
+py scripts\updown_alerts.py signal
+py scripts\updown_alerts.py signal --series KXBTC15M,KXETH15M --conf 0.875 --margin 3
+```
+
+One line per open 15-minute window, for example:
+
+```
+BTC  closes 14:45 (9.2 min left)  target 67,250.00  now 67,301.12  fair chance of Up 54%  ->  UP    Up costs 0.42 on Kalshi, all-in 0.438 a contract (pays 2.28x), edge +10.2 pts  candles: bullish (hammer)
+ETH  closes 14:45 (9.2 min left)  target 3,512.40  now 3,512.10  fair chance of Up 49%  ->  WAIT (no side pays enough)  candles: none
+```
+
+and when Down is the cheap side, the line names Down's own chance and price:
+
+```
+BTC  closes 14:45 (9.0 min left)  target 97.50  now 97.54  fair chance of Up 53% (Down 47%)  ->  DOWN  Down costs 0.42 on Kalshi, all-in 0.438 a contract (pays 2.28x), edge +3.1 pts  candles: bullish (hammer)
+```
+
+| on the line | meaning |
+|---|---|
+| closes, min left | the window's close in THIS PC's clock time, and the minutes left |
+| target, now | Kalshi's target for the window (`floor_strike`) and the Coinbase price |
+| fair chance of Up | the model's probability that the window ends Up; a DOWN call adds `(Down NN%)`, the chance its edge is measured from |
+| UP / DOWN / WAIT | the call |
+| Up costs / Down costs | the called side's price on Kalshi: the YES ask for UP, 1 minus the YES bid for DOWN |
+| all-in | ask + the real fee per contract for a 10-contract order |
+| pays | 1 / all-in: what a dollar staked returns if the side wins |
+| edge | the model's chance for that side minus the all-in cost, in points |
+| candles | the candlestick reading: bullish / bearish / none, and the pattern names |
+
+**The call is the side that is CHEAP for its odds, not the likelier side.** When Up is
+53% likely and costs 60c while Down is 47% likely and costs 42c, the call is DOWN. A
+call is made only when a side beats its all-in cost by more than `--margin` points
+(default 3, the author's number for BTC and ETH). WAIT says why: no side pays enough,
+too close to the target, under a minute left, or `model unavailable: <the reason>`.
+
+It needs no Kalshi credentials (both endpoints are public). If Coinbase cannot be read,
+each window of that series reads `WAIT (model unavailable: ...)`; if Kalshi cannot be
+read, that series says so. The exit code is 1 only when nothing could be read at all.
+It is the same calculation the paper rules trade on - and no more proven than they are.
+
+### "Tell me when everything lines up" - the alerts
+
+`py scripts\updown_alerts.py run` is a small watcher (the **PolybotAlerts** scheduled
+task, added by `install_autostart.ps1`). Once a minute it looks at the open BTC and ETH
+windows; when every condition below holds at the same look, it shows a pop-up on the PC
+(with a short sound) and, if the phone is set up, sends a push:
+
+```
+BTC UP - pay 0.42 (2.3x) - fair 54% - edge 9 pts - 9 min left
+paper signal, not a sure win
+```
+
+**It never trades**, and the only file it appends to is `data/updown_alerts.jsonl`.
+
+The definition is fixed in the code as `ALERT_SPEC`, `ALERT_VERSION = 1`, and stamped on
+every alert:
+
+| condition | value | why |
+|---|---|---|
+| minutes left | 3 to 13, both included | earlier the book is still forming; later there is no time to act on a phone alert, and the indicator's own "too close to call" rule begins (applied too) |
+| model shrink (`conf`) | 0.875 | the middle of the author's "around 0.85-0.9" for BTC and ETH |
+| edge | at least 8 points, no margin subtracted | `edge = chance of the side - (ask + fee per contract at 10 contracts)`. The rules ask for 3 points; an alert is meant to be rare |
+| candlesticks | the signal AGREES with the side | bullish for UP, bearish for DOWN; none or mixed is not agreement |
+| order book | 10 contracts resting AT the ask | the paper trader's fill gate, the same depth function and the same probe one tick inside the price: a price nobody can be filled at is not a setup |
+| freshness | candles under 3 minutes old; the Coinbase price in hand within 5 s of asking Kalshi for the quotes | the trader's own limits: an old quote beside a new price looks exactly like a bargain |
+| how often | one alert per window ever - the first side that lines up, never the other side later; at most 6 alerts an hour | the paper trader takes one bet per (window, rule), and the exact test assumes one bet a window; a restart re-reads the log and does not alert twice; setups past the limit are logged as `suppressed`, counted, not sent |
+
+**Without Kalshi credentials the watcher can never alert**: the order book cannot be
+checked, and an alert is never sent unchecked (unlike the paper trader, which books
+ungated and counts it). The same holds for a lookup that fails. Both are counted
+(`no_credentials`, `depth_errors`), and the heartbeat, `status` and the watchdog say
+"cannot alert" in so many words.
+
+Changing ANY term of the definition is a new hypothesis: bump `ALERT_VERSION`. `report`
+keeps the versions apart and never pools them.
+
+### The record: is an alert worth anything?
+
+Each alert is scored. Once its window has closed the watcher asks Kalshi for the result
+and appends an `outcome` row: what ONE contract bought at the alerted ask and held to
+settlement made, after the real fee of a 10-contract order (`1 - ask - fee` if it won,
+`-(ask + fee)` if it lost). No result yet is asked again with a growing pause (1, 2, 4,
+8, 15, 30, 60 minutes); after 24 hours it is given up on, with a row that says so.
+
+```
+py scripts\updown_alerts.py report
+```
+
+prints, per alert version: the alerts (every setup that met the definition, and how
+many of them reached no channel - those are scored too), settled, the win rate, the
+average chance the model gave, the average price paid, the net per contract after fees,
+and the exact p-value from `sleeve_paper.forward_stats` - the scorer every forward rule
+is judged by. A p-value below 0.001 is printed as `<0.001`, never as zero. Below 30
+settled alerts it only says "collecting".
+
+Read it honestly. Until about 100 alerts have settled the record proves nothing. An
+alert is the model's best-looking setup, not a sure win.
+
+**BTC and ETH move together, and that matters.** A BTC alert and an ETH alert in the same
+quarter-hour usually win or lose together: they are near enough one bet, and the plain
+p-value counts them as two. When most alerts come in such pairs it calls a lucky record
+"edge" two to three times as often as it should (simulated with no edge at all, 150
+alerts at 28c: the plain p falls under 0.05 in about 4% of records when no alert has a
+twin and about 9% when every alert has one that settles the same way; the
+one-a-quarter-hour p stays at about 3-4% in both). So the report counts them -
+`same quarter-hour  N of the M came together with an alert on the other coin` - and
+prints a second p from the first alert of each quarter-hour only, marked GO BY THIS ONE.
+With no pairs the two are the same and only one is printed.
+
+Only the first alert of a window is judged. The watcher sends one a window; if a log
+ever holds a later one on the same window, the report leaves it out and says how many.
+
+The alert record is NOT a registered forward rule: it
+is not in the false-discovery family, and it cannot turn live money on. Only a
+registered rule that earns EDGE can.
+
+### The phone
+
+```
+py scripts\updown_alerts.py setup-phone
+py scripts\updown_alerts.py test
+```
+
+`setup-phone` creates a random private topic name, saves it in `.env` as `NTFY_TOPIC`
+(no other line of `.env` is touched; `.env` is git-ignored) and prints it ONCE with the
+steps: install the free **ntfy** app, press "Subscribe to topic", type the name. `test`
+sends one clearly labelled TEST alert through every channel and says which arrived.
+
+- **The topic name is a secret.** Anyone who knows it can read the alerts. It is never
+  printed in a log, the heartbeat, a report or an error (it is shown as its first four
+  characters). If it leaks: `setup-phone --new`, and subscribe to the new one.
+- The alerts go through the public ntfy.sh service. They contain the market call only -
+  never an account, a balance or a key id. `NTFY_SERVER=https://...` in `.env` points
+  the watcher at another ntfy server: https only, a plain host address (no
+  `user:password@` part - it would end up in the log), and a redirect from the server
+  is refused, never followed.
+- A push that times out, or is answered "too busy" (429) or with a server error (5xx),
+  is tried once more two seconds later. Anything else fails at once.
+- `setup-phone` keeps `.env` as private as it was (its permissions are carried over; a
+  new one is created readable by the owner only) and follows a linked `.env`.
+- `status` and `setup-phone` say WHY when a topic is in `.env` but cannot be used.
+- The watcher picks up a new topic within a minute; it need not be restarted.
+- A push or a pop-up that fails never stops the watcher. Failures are counted in the
+  heartbeat (`send_fail`), logged once per cycle, and the alert is still recorded.
+- An alert whose row cannot be written (the log is open in another program, the disk is
+  full) is still sent, and its row is OWED: held in memory, counted toward the hourly
+  limit and today's count, scored like any other, and written by the first cycle that
+  can. The heartbeat (`unlogged`), `status` and the watchdog say so for as long as it
+  lasts. The one way to lose it is to stop the watcher before the log is writable again.
+
+### Is it running?
+
+```
+py scripts\updown_alerts.py status
+```
+
+says in plain words whether the watcher is running, when it last looked, how many
+alerts it sent today, which channels are on, and - if it cannot alert - why. The
+watcher writes `data/updown_alerts_heartbeat.json` every cycle, also after a cycle that
+failed, and what it prints goes to `logs\task_PolybotAlerts.log`.
+
+The watchdog (`scripts/healthcheck.py`) knows the task: a heartbeat more than 10
+minutes old counts as not working (restarted under the same rules as the other bots),
+and section `[alerts]` prints one line - alerts today, channels on or off - with a WARN
+when the watcher cannot alert. On a PC that pulled this code but has not re-run
+`install_autostart.ps1`, the missing task is a WARN that says to re-run it, not a FAIL.
+
+### Limits, plainly
+
+- The pop-up uses the Windows notification service through PowerShell. It could not be
+  tried on the development machine (not Windows), so NONE of it is proven until `test`
+  has been run on the PC: once in a normal window, and once the way the task runs it
+  (`Start-ScheduledTask PolybotAlerts`, then wait for a real alert or check
+  `logs\task_PolybotAlerts.log` for `toast alert not sent`). Some antivirus products
+  dislike a hidden PowerShell started with an encoded command; if the pop-up fails only
+  from the task, that is the first thing to look at.
+- When notifications are turned off in Windows (for PowerShell, for the user, or by a
+  policy) the pop-up reads FAILED with that reason instead of SENT. "Do not disturb" /
+  Focus assist is different: Windows accepts the pop-up and hides it, and nothing can
+  tell the watcher. The phone push is independent of both.
+- An alert is a look taken once a minute. A setup that appears and is gone inside a
+  minute is not seen; by the time a phone alert is read the price may have moved.
+- Scoring assumes the alerted ask was paid for one contract and held to settlement.
+  Nobody is assumed to have traded; it measures the definition, not a person.
+- Everything said above about the model applies: Coinbase is not the settlement index,
+  the constants are the author's, and the market's price usually already knows.

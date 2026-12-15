@@ -3,6 +3,7 @@
 .env.bak.*
 .env.local
 .env.*.bak
+.env.tmp
 __pycache__/
 *.pyc
 *.pyo

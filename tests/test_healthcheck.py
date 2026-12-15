@@ -167,7 +167,7 @@ def test_a_task_absent_from_a_real_answer_is_not_registered(results, windows):
     hc.check_tasks(repair=False)
     assert _by_status(results, hc.FAIL) == [
         "PolybotPaper NOT REGISTERED - run install_autostart.ps1"]
-    assert len(_by_status(results, hc.OK)) == 3
+    assert len(_by_status(results, hc.OK)) == len(hc.TASKS) - 1
 
     results.clear()
     windows(FakeScheduler({}))                    # answered: nothing is registered
@@ -998,7 +998,17 @@ def test_positions_that_are_late_only_because_the_pc_slept_are_not_reported(resu
 # ── main(), run after run: what PolybotHealth actually logs ────────────────────
 
 FRESH = {"stage0_crypto.jsonl": 0.5, "stage0_history.jsonl": 30.0,
-         "paper_crypto15.jsonl": 1.0, "sleeve_paper_heartbeat.json": 1.0}
+         "paper_crypto15.jsonl": 1.0, "sleeve_paper_heartbeat.json": 1.0,
+         "updown_alerts_heartbeat.json": 0.5}
+HEALTHY_ALERT_HEARTBEAT = {          # what updown_alerts writes on a quiet, able minute
+    "ts": "2026-11-25T11:59:30+00:00", "v": 1, "cycle_error": None, "failed_cycles": 0,
+    "took_s": 0.4, "series": {"KXBTC15M": "ok", "KXETH15M": "ok"}, "markets": 2,
+    "in_window": 2, "blocked": {"no_edge": 2}, "setups": 0, "alerts": 0, "alerts_today": 2,
+    "suppressed": 0, "already": 0, "fill_gate": "on", "no_credentials": 0,
+    "depth_errors": 0, "no_depth": 0, "model_errors": 0, "list_errors": 0,
+    "market_errors": 0, "scored": 0, "pending": 0, "gave_up": 0, "poll_errors": 0,
+    "channels": {"toast": "on", "phone": "on"}, "send_fail": {}, "send_fail_total": {},
+    "cannot_alert": None}
 
 
 class Host:
@@ -1016,6 +1026,7 @@ class Host:
         world.write("stage0_history.jsonl", "{}\n")
         _ledger(world.path("paper_crypto15.jsonl"), _bet("KXBTC15M-A", 1))
         world.write("sleeve_paper_heartbeat.json", TODAYS_SLEEVE_HEARTBEAT)
+        world.write("updown_alerts_heartbeat.json", HEALTHY_ALERT_HEARTBEAT)
         # not what these tests are about, and they read the real repo's files or ports
         for name in ("check_deps", "check_ports", "check_api", "check_model_integrity",
                      "check_news_regime", "check_news_calendar", "check_env_auth"):
@@ -1683,3 +1694,106 @@ def test_the_retired_trend_snapshot_is_no_longer_judged(results, world):
     world.write("stage0_crypto.jsonl", "{}\n", age_min=0.5)
     hc.check_data_flow()
     assert not [m for st, sec, m in results if "trend" in m]
+
+
+# ── PolybotAlerts: the Up/Down alert watcher (scripts/updown_alerts.py) ────────
+
+def test_the_alert_watcher_is_in_every_table_the_watchdog_keeps():
+    assert "PolybotAlerts" in hc.TASKS and "PolybotAlerts" in hc.ROLLOUT_TASKS
+    assert hc.TASK_CMD["PolybotAlerts"] == "scripts\\updown_alerts.py run"
+    assert hc.TASK_LOCK["PolybotAlerts"] == "updown_alerts"
+    assert "py scripts\\updown_alerts.py run" in hc._by_hand("PolybotAlerts")
+    import updown_alerts as ua
+    assert ua.LOCK_NAME == hc.TASK_LOCK["PolybotAlerts"]        # the lock the bot really holds
+    assert ua.HEARTBEAT.name == hc.ALERT_HB                      # ...and the file it writes
+
+
+def test_a_pc_that_pulled_but_did_not_reinstall_gets_a_warning_not_a_failure(
+        results, windows):
+    """The other tasks are registered, PolybotAlerts is not: the installer has not been
+    run again since the pull. That is a step to take, named - never a FAIL."""
+    sched = windows(FakeScheduler({t: "Running" for t in hc.TASKS if t != "PolybotAlerts"}))
+    hc.check_tasks(repair=True)
+    assert _by_status(results, hc.FAIL) == []
+    (warn,) = _by_status(results, hc.WARN)
+    assert warn.startswith("PolybotAlerts is not installed yet - re-run "
+                           "install_autostart.ps1 (adds PolybotAlerts)")
+    assert sched.sent == []                       # nothing to start: it does not exist
+
+
+def test_no_alert_heartbeat_yet_says_to_rerun_the_installer(results, world):
+    hc.check_alerts()
+    assert _said(results, "alerts") == [
+        (hc.WARN, "the Up/Down alert watcher has never run - re-run install_autostart.ps1 "
+                  "(adds PolybotAlerts)")]
+
+
+def test_a_healthy_alert_watcher_is_one_ok_line(results, world):
+    world.write(hc.ALERT_HB, HEALTHY_ALERT_HEARTBEAT, age_min=0.5)
+    hc.check_alerts()
+    ((status, msg),) = _said(results, "alerts")
+    assert status == hc.OK and msg.startswith("2 alert(s) today; PC pop-up on, phone on")
+
+
+def test_a_watcher_with_no_kalshi_credentials_is_a_warning_that_says_so(results, world):
+    """Alive, cycling, and unable to ever alert: it must not read as fine."""
+    world.write(hc.ALERT_HB, dict(HEALTHY_ALERT_HEARTBEAT, fill_gate="off", alerts_today=0,
+                                  channels={"toast": "on", "phone": "off"}), age_min=0.5)
+    hc.check_alerts()
+    ((status, msg),) = _said(results, "alerts")
+    assert status == hc.WARN
+    assert msg.startswith("0 alert(s) today; PC pop-up on, phone off - cannot alert: no "
+                          "Kalshi credentials")
+
+
+def test_rows_the_alert_log_could_not_take_are_a_warning_while_they_are_owed(results, world):
+    """The watcher keeps cycling when its log is busy (the rows are held and written
+    later), so nothing else would say that alerts are going out unrecorded."""
+    world.write(hc.ALERT_HB, dict(HEALTHY_ALERT_HEARTBEAT, unlogged=2, log_errors=1,
+                                  log_error="PermissionError: [Errno 13] in use"),
+                age_min=0.5)
+    hc.check_alerts()
+    world.write(hc.ALERT_HB, dict(HEALTHY_ALERT_HEARTBEAT, unlogged=0, log_errors=0,
+                                  log_error=None), age_min=0.5)
+    hc.check_alerts()
+    (warn, msg), (ok, _) = _said(results, "alerts")
+    assert warn == hc.WARN and ok == hc.OK
+    assert "2 row(s) could not be written to the alert log" in msg
+    assert "PermissionError" in msg and "updown_alerts.jsonl" in msg
+
+
+def test_alert_watcher_troubles_warn_and_never_fail(results, world):
+    world.write(hc.ALERT_HB, HEALTHY_ALERT_HEARTBEAT, age_min=11)
+    hc.check_alerts()
+    world.write(hc.ALERT_HB, dict(HEALTHY_ALERT_HEARTBEAT, failed_cycles=4,
+                                  cycle_error="KeyError: 'x'"), age_min=0.5)
+    hc.check_alerts()
+    world.write(hc.ALERT_HB, dict(HEALTHY_ALERT_HEARTBEAT, send_fail={"phone": 1},
+                                  channels={"toast": "off", "phone": "off"}), age_min=0.5)
+    hc.check_alerts()
+    world.write(hc.ALERT_HB, "{not json", age_min=0.5)
+    hc.check_alerts()
+    said = _said(results, "alerts")
+    assert [st for st, _ in said] == [hc.WARN] * 4, said
+    assert "heartbeat 11 min old" in said[0][1] and "no alerts are being sent" in said[0][1]
+    assert "cycle is failing (4 in a row): KeyError" in said[1][1]
+    assert "no channel is on" in said[2][1] and "phone x1" in said[2][1]
+
+
+def test_a_stalled_alert_watcher_is_judged_by_its_heartbeat(world):
+    assert hc._evidence("PolybotAlerts") is None                # never ran: nothing to judge
+    world.write(hc.ALERT_HB, HEALTHY_ALERT_HEARTBEAT, age_min=1)
+    assert hc._evidence("PolybotAlerts")[0] is False and hc._working("PolybotAlerts")
+    world.age(hc.ALERT_HB, 11)
+    stale, what, _ = hc._evidence("PolybotAlerts")
+    assert stale and what == "heartbeat 11 min old"
+
+
+def test_the_watchdog_runs_the_alert_selftest(monkeypatch, results):
+    seen = []
+
+    class R:
+        returncode, stdout, stderr = 0, "", ""
+    monkeypatch.setattr(hc.subprocess, "run", lambda cmd, **kw: seen.append(cmd[1]) or R())
+    hc.check_selftests()
+    assert any(str(c).endswith("updown_alerts.py") for c in seen)

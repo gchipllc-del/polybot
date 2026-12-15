@@ -50,17 +50,26 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from lib.winproc import NO_WINDOW, console_python  # noqa: E402
 
 IS_WIN = sys.platform.startswith("win")
-TASKS = ["PolybotDashboards", "PolybotStage0", "PolybotPaper", "PolybotSleeves"]
+TASKS = ["PolybotDashboards", "PolybotStage0", "PolybotPaper", "PolybotSleeves",
+         "PolybotAlerts"]
+# Tasks added AFTER machines were first installed. A pull brings the code, but the task
+# exists only once install_autostart.ps1 is run again - so on a machine where the older
+# tasks are registered and this one is not, "not registered" is a step still to take (a
+# WARN that names it), not a breakage. Where nothing at all is registered it FAILs with
+# the rest.
+ROLLOUT_TASKS = {"PolybotAlerts"}
 NEWS_TASK = "PolybotNews"                # hourly, runs and exits: 'Ready' is its normal state
 RETIRED_TASKS = ["PolybotHermes"]        # no longer installed (owner decision E, 2026-11-25)
 TASK_CMD = {                             # what each task runs (install_autostart.ps1)
     "PolybotDashboards": "scripts\\run_dashboards.py",
     "PolybotStage0": "scripts\\stage0_collector.py collect",
     "PolybotPaper": "scripts\\paper_trader.py run",
-    "PolybotSleeves": "scripts\\sleeve_paper.py run"}
+    "PolybotSleeves": "scripts\\sleeve_paper.py run",
+    "PolybotAlerts": "scripts\\updown_alerts.py run"}
 TASK_LOCK = {                            # the lib.single_instance name each one holds
     "PolybotDashboards": "run_dashboards", "PolybotStage0": "stage0_collector",
-    "PolybotPaper": "paper_trader", "PolybotSleeves": "sleeve_paper"}
+    "PolybotPaper": "paper_trader", "PolybotSleeves": "sleeve_paper",
+    "PolybotAlerts": "updown_alerts"}
 RESTART_EVERY_MIN = 60.0                 # at most one automatic restart per task per hour
 QUERY_DONE = "polybot-task-query-done"   # echoed after the task list: PowerShell answered
 PORTS = [("crypto dashboard", 5153), ("command center", 5155)]   # 5154 weather: retired
@@ -81,6 +90,8 @@ PAPER_HB_STALE_MIN = 10.0                  # its cycle is 60s, like the collecto
 SLEEVE_HB = "sleeve_paper_heartbeat.json"  # written by sleeve_paper every cycle (2 min)
 SLEEVE_HB_STALE_MIN = 10.0
 SLEEVE_CYCLE_MIN = 2.0
+ALERT_HB = "updown_alerts_heartbeat.json"  # written by updown_alerts every cycle (1 min)
+ALERT_HB_STALE_MIN = 10.0
 # A position still open this long after its market closed is overdue: a crypto window's
 # result normally arrives within minutes, a daily-high result within about nine hours.
 PAPER_OVERDUE_MIN = 60.0
@@ -509,6 +520,10 @@ def _evidence(task: str) -> tuple[bool, str, float] | None:
         age = age_of(_data(SLEEVE_HB))
         return None if age == float("inf") else (
             too_old(age, SLEEVE_HB_STALE_MIN), f"heartbeat {age:.0f} min old", now - age * 60)
+    if task == "PolybotAlerts":
+        age = age_of(_data(ALERT_HB))
+        return None if age == float("inf") else (
+            too_old(age, ALERT_HB_STALE_MIN), f"heartbeat {age:.0f} min old", now - age * 60)
     if task == "PolybotPaper":
         hb, ledger = age_of(_data(PAPER_HB)), age_of(PAPER_LOG)
         newest = min(hb, ledger)
@@ -760,6 +775,10 @@ def check_tasks(repair: bool) -> None:
         st = states.get(t)
         if st is None and not answered:
             unknown.append(t)
+        elif st is None and t in ROLLOUT_TASKS and any(o in states for o in TASKS):
+            record(WARN, "tasks", f"{t} is not installed yet - re-run "
+                                  f"install_autostart.ps1 (adds {t}); the other tasks "
+                                  f"are not affected")
         elif st is None:
             record(FAIL, "tasks", f"{t} NOT REGISTERED - run install_autostart.ps1")
         elif st.lower() == "running":
@@ -1722,11 +1741,83 @@ def _sleeve_cycle_warnings(s: dict, blind: bool = False) -> list[str]:
     return out
 
 
+def check_alerts() -> None:
+    """The Up/Down alert watcher (scripts/updown_alerts.py) writes a heartbeat every cycle
+    (1 min). One line: alerts today and which channels are on.
+
+    Everything here is a WARN at most. The watcher only reads and notifies - no ledger,
+    no forward record of a trading rule depends on it - so its troubles must never turn
+    the whole system UNHEALTHY; whether its TASK is up is [tasks]' business, and that can
+    FAIL. But a watcher that is alive and cannot alert must not read as fine either: with
+    no Kalshi credentials it can never check the order book and so never sends anything,
+    and that is said here in so many words."""
+    hb = _data(ALERT_HB)
+    if not hb.exists():
+        record(WARN, "alerts", "the Up/Down alert watcher has never run - re-run "
+                               "install_autostart.ps1 (adds PolybotAlerts)")
+        return
+    age, s = _age_min(hb), _read_json(hb)
+    if s is None or age is None:
+        record(WARN, "alerts", "heartbeat unreadable")
+        return
+    if age > ALERT_HB_STALE_MIN:
+        record(WARN, "alerts", f"alert watcher heartbeat {age:.0f} min old (it looks once "
+                               f"a minute) - no alerts are being sent; see "
+                               f"logs\\task_PolybotAlerts.log")
+        return
+    if s.get("cycle_error"):
+        n = _n(s, "failed_cycles")
+        row = f"{n:.0f} in a row" if n is not None else "the last one"
+        record(WARN, "alerts", f"the alert watcher's cycle is failing ({row}): "
+                               f"{str(s['cycle_error'])[:140]} - no alerts while this lasts")
+        return
+    ch = s.get("channels") if isinstance(s.get("channels"), dict) else {}
+    on = ", ".join(f"{name} {'on' if ch.get(key) == 'on' else 'off'}"
+                   for key, name in (("toast", "PC pop-up"), ("phone", "phone")))
+    today = _n(s, "alerts_today")
+    line = f"{today:.0f} alert(s) today; {on}" if today is not None else on
+    notes = []
+    gate = s.get("fill_gate")
+    if gate == "off":
+        notes.append("cannot alert: no Kalshi credentials - the order book cannot be "
+                     "checked, so no alert is ever sent (see [auth])")
+    elif gate == "down":
+        notes.append("cannot alert: Kalshi credentials are configured but unusable right "
+                     "now - the order book cannot be checked (see [auth])")
+    if ch and all(v != "on" for v in ch.values()):
+        notes.append("no channel is on - alerts are logged but nobody is told (phone: py "
+                     "scripts\\updown_alerts.py setup-phone)")
+    lists, series = _n(s, "list_errors"), s.get("series")
+    if lists and isinstance(series, dict) and lists >= len(series):
+        notes.append("Kalshi's open markets could not be listed in the last cycle")
+    model = _n(s, "model_errors")
+    if _confirmed("alerts.model", bool(model)):
+        notes.append("the Up/Down model had no usable Coinbase price or candles in the "
+                     "last cycle, and already at the previous check")
+    owed = _n(s, "unlogged")
+    if owed:
+        # delivered but not on disk: lost if the watcher stops before the log is writable.
+        # Said at every check while it lasts - the watcher itself no longer fails over it.
+        notes.append(f"{owed:.0f} row(s) could not be written to the alert log and are "
+                     f"held in memory ({str(s.get('log_error') or 'reason unknown')[:80]}) "
+                     f"- close any program that has updown_alerts.jsonl open; do not stop "
+                     f"the watcher until this clears")
+    fails = s.get("send_fail") if isinstance(s.get("send_fail"), dict) else {}
+    if any(fails.values()):
+        notes.append("an alert could not be delivered in the last cycle ("
+                     + ", ".join(f"{k} x{v}" for k, v in sorted(fails.items()) if v)
+                     + "; py scripts\\updown_alerts.py test)")
+    if notes:
+        record(WARN, "alerts", f"{line} - " + "; ".join(notes))
+    else:
+        record(OK, "alerts", f"{line} (looked {age:.0f} min ago)")
+
+
 def check_selftests() -> None:
     """Every module ships a selftest; run them all. This is the post-pull smoke test."""
     mods = ["stage0_collector.py", "shadow_book.py", "paper_trader.py",
             "diagnostics.py", "news_agent.py", "sleeve_scan.py", "sleeve_paper.py",
-            "strategy_check.py"]
+            "strategy_check.py", "updown_alerts.py"]
     for m in mods:
         try:
             r = subprocess.run([console_python(), str(ROOT / "scripts" / m), "selftest"],
@@ -1790,6 +1881,7 @@ def main() -> int:
     _safely(check_news_regime)
     _safely(check_news_calendar)
     _safely(check_sleeve_paper)
+    _safely(check_alerts)
     _safely(check_disk)
     if "--fast" not in sys.argv:
         _safely(check_selftests)

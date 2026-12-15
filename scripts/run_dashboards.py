@@ -202,7 +202,7 @@ def doctor() -> int:
     if is_win:
         out = _run(["powershell", "-NoProfile", "-Command",
                     "Get-ScheduledTask PolybotDashboards,PolybotStage0,PolybotPaper,"
-                    "PolybotSleeves,PolybotNews,PolybotHealth "
+                    "PolybotSleeves,PolybotAlerts,PolybotNews,PolybotHealth "
                     "-ErrorAction SilentlyContinue | "
                     "Select-Object TaskName,State | Format-Table -AutoSize | Out-String"])
         print("\n".join(f"      {l}" for l in out.splitlines() if l.strip()) or "      (none found)")

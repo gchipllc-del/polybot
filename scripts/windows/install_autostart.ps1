@@ -1,4 +1,4 @@
-# install_autostart.ps1 — register the dashboards + Stage-0 collector to start at logon
+# install_autostart.ps1 - register the dashboards + Stage-0 collector to start at logon
 # on THIS Windows computer. Self-locating; idempotent (re-run any time to refresh paths).
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\windows\install_autostart.ps1
@@ -40,7 +40,13 @@ $tasks = @(
        Every = 60; LimitMin = 20 },
     # Multi-sleeve forward paper trader (scripts\sleeve_paper.py): pre-registered rules on
     # every sleeve worth watching, same fill gate as PolybotPaper. Long-running, like it.
-    @{ Name = "PolybotSleeves";    Args = "scripts\sleeve_paper.py run" }
+    @{ Name = "PolybotSleeves";    Args = "scripts\sleeve_paper.py run" },
+    # Up/Down alert watcher (scripts\updown_alerts.py): once a minute it looks at the open
+    # 15-minute crypto windows and sends a PC pop-up (and a phone push, once
+    # `py scripts\updown_alerts.py setup-phone` was run) when its fixed definition of
+    # "everything aligned" holds. It only reads and alerts - it never trades.
+    # Long-running, like PolybotSleeves.
+    @{ Name = "PolybotAlerts";     Args = "scripts\updown_alerts.py run" }
 )
 
 # Retired 2026-11-25 (owner decision E). PolybotHermes ran the daily bounded-optimizer
@@ -131,7 +137,9 @@ Write-Host "  paper      : py scripts\paper_trader.py report    (forward-only, n
 Write-Host "  shadow     : py scripts\shadow_book.py report"
 Write-Host "  news       : py scripts\news_agent.py status      (report: does caution pay?)"
 Write-Host "  sleeves    : py scripts\sleeve_paper.py report     (every sleeve, forward)"
-Write-Host "  status     : Get-ScheduledTask PolybotDashboards,PolybotStage0,PolybotPaper,PolybotSleeves,PolybotNews"
+Write-Host "  up or down : py scripts\updown_alerts.py signal     (UP / DOWN / WAIT, right now)"
+Write-Host "  alerts     : py scripts\updown_alerts.py status     (phone: setup-phone, then test)"
+Write-Host "  status     : Get-ScheduledTask PolybotDashboards,PolybotStage0,PolybotPaper,PolybotSleeves,PolybotAlerts,PolybotNews"
 Write-Host "  health     : py scripts\healthcheck.py           (add --repair to fix)"
 Write-Host "  diagnose   : py scripts\run_dashboards.py --doctor"
 Write-Host "  remove     : rerun this script with -Uninstall"
