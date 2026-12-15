@@ -10,6 +10,15 @@ entry price, side, minutes left at entry, hour of day, day, book depth, regime, 
 kind - each with the win rate it NEEDED to break even beside the win rate it GOT, then
 every losing bet.
 
+A RULE THAT SELLS EARLY (an updown rule with a take-profit) is a different animal. "Win
+rate needed = price + fee" is the break-even only when a win pays $1; a take-profit win
+pays the exit gain less two fees, a fraction of that. Shown with the settlement
+arithmetic, such a rule beat its "needed" rate, had fewer losses than it "could afford",
+and had lost money. So where any bet of a group left by take-profit the entry-price
+break-even is not printed for it: the top line gives the win rate the rule needed at its
+OWN realised average win and loss, a cut's `needed` column reads n/a, and `<` marks a
+cut that lost money. A cut by how the bet closed (take-profit / settlement) is added.
+
 READ IT AS A DESCRIPTION, NOT A TEST. These cuts are chosen after the result is known:
 with a dozen cuts, some cell always looks bad by luck. A cell can nominate a NEW rule to
 pre-register and test forward; it can never rescue or re-tune the rule it came from.
@@ -45,8 +54,9 @@ def _tz(series: str):
 
 
 def bets(rows: list[dict], rule: str, named_at: float = 0.0) -> list[dict]:
-    """The rule's settled bets (one per ticker, opened after named_at), each with what
-    its open row recorded. Same selection as sleeve_paper.trades_of."""
+    """The rule's closed bets (one per ticker, opened after named_at), each with what
+    its open row recorded. Same selection as sleeve_paper.trades_of. `via` is how the
+    bet closed: "take_profit" when it was sold before settlement, else "settlement"."""
     opens = {r.get("ticker"): r for r in rows
              if r.get("t") == "open" and r.get("rule") == rule}
     out, seen = [], set()
@@ -72,7 +82,8 @@ def bets(rows: list[dict], rule: str, named_at: float = 0.0) -> list[dict]:
             "ticker": tk, "event": r.get("event") or o.get("event"), "series": series,
             "side": r.get("side") or o.get("side") or "?", "price": price, "n": n,
             "won": bool(r.get("won")), "pnl": float(r.get("pnl") or 0.0),
-            "need": price + fee / n,                 # win rate that breaks even
+            "need": price + fee / n,                 # win rate that breaks even AT SETTLEMENT
+            "via": "take_profit" if r.get("via") == "take_profit" else "settlement",
             "t_open": t_open, "mins_left": (None if None in (t_open, t_close)
                                             else (t_close - t_open) / 60.0),
             "life_frac": o.get("life_frac"), "depth": o.get("depth"),
@@ -115,11 +126,24 @@ CUTS = [
 
 
 def cell(group: list[dict]) -> dict:
+    """One group of bets. `need` - the win rate that breaks even at the entry prices - is
+    None when any of them was sold early: it assumes a win pays $1, and theirs did not.
+    `tp` counts those; `need_real` is the break-even at the group's own average win and
+    loss (None without both a win and a loss), which holds however the bets closed."""
     n = len(group)
     w = sum(b["won"] for b in group)
     ct = sum(b["n"] for b in group)
     net = sum(b["pnl"] for b in group)
-    return {"n": n, "losses": n - w, "wr": w / n, "need": sum(b["need"] for b in group) / n,
+    tp = sum(1 for b in group if b.get("via") == "take_profit")
+    won = [b["pnl"] for b in group if b["won"]]
+    lost = [b["pnl"] for b in group if not b["won"]]
+    need_real = None
+    if won and lost:
+        aw, al = sum(won) / len(won), -sum(lost) / len(lost)
+        need_real = al / (aw + al) if aw > 0 and al >= 0 and aw + al > 0 else None
+    return {"n": n, "losses": n - w, "wr": w / n,
+            "need": None if tp else sum(b["need"] for b in group) / n,
+            "need_real": need_real, "tp": tp,
             "net": net, "cpc": 100.0 * net / ct if ct else 0.0}
 
 
@@ -150,15 +174,30 @@ def render(rule: str, bs: list[dict], max_losses: int = 40) -> str:
     lost = [b for b in bs if not b["won"]]
     avg_win = sum(b["pnl"] for b in wins) / len(wins) if wins else 0.0
     avg_loss = sum(b["pnl"] for b in lost) / len(lost) if lost else 0.0
-    out += [f"{c['n']} settled bets, {c['losses']} lost.  net ${c['net']:+.2f}  "
-            f"({c['cpc']:+.2f}c per contract)",
-            f"win rate got {c['wr']:.2%}   win rate NEEDED to break even {c['need']:.2%}",
-            f"average win ${avg_win:+.2f}   average loss ${avg_loss:+.2f}"
-            + (f"   -> one loss costs {abs(avg_loss / avg_win):.0f} wins" if avg_win > 0 and lost
-               else ""),
-            f"losses it could afford at these prices: about {c['n'] * (1 - c['need']):.1f}; "
-            f"it had {c['losses']}", ""]
-    for title, key in CUTS:
+    one_loss = (f"   -> one loss costs {abs(avg_loss / avg_win):.0f} wins"
+                if avg_win > 0 and lost else "")
+    if not c["tp"]:
+        out += [f"{c['n']} settled bets, {c['losses']} lost.  net ${c['net']:+.2f}  "
+                f"({c['cpc']:+.2f}c per contract)",
+                f"win rate got {c['wr']:.2%}   win rate NEEDED to break even {c['need']:.2%}",
+                f"average win ${avg_win:+.2f}   average loss ${avg_loss:+.2f}" + one_loss,
+                f"losses it could afford at these prices: about "
+                f"{c['n'] * (1 - c['need']):.1f}; it had {c['losses']}", ""]
+    else:
+        real = ("cannot be said yet (it needs a win and a loss)" if c["need_real"] is None
+                else f"{c['need_real']:.2%}")
+        out += [f"{c['n']} closed bets ({c['tp']} sold early by take-profit, "
+                f"{c['n'] - c['tp']} held to settlement), {c['losses']} lost.  "
+                f"net ${c['net']:+.2f}  ({c['cpc']:+.2f}c per contract)",
+                f"win rate got {c['wr']:.2%}   win rate needed AT ITS OWN average win and "
+                f"loss: {real}",
+                f"average win ${avg_win:+.2f}   average loss ${avg_loss:+.2f}" + one_loss,
+                "a take-profit win pays the exit gain less two fees, not $1: the entry "
+                "price alone does not say",
+                "what win rate this rule needs, so no 'needed' is shown where a bet was "
+                "sold early.", ""]
+    cuts = CUTS + ([("how the bet closed", lambda b: b["via"])] if c["tp"] else [])
+    for title, key in cuts:
         rows = table(bs, key)
         if len(rows) > 40:                      # e.g. days: keep the ones that matter
             rows = [kv for kv in rows if kv[1]["losses"]]
@@ -166,9 +205,13 @@ def render(rule: str, bs: list[dict], max_losses: int = 40) -> str:
         out.append(title)
         out.append(f"  {'':<22}{'bets':>6}{'lost':>6}{'got':>9}{'needed':>9}{'net$':>10}{'c/ct':>8}")
         for k, v in rows:
-            flag = "  <" if v["wr"] < v["need"] and v["losses"] else ""
+            if v["need"] is None:               # some of these were sold early
+                flag, need = ("  <" if v["net"] < 0 else ""), f"{'n/a':>9}"
+            else:
+                flag = "  <" if v["wr"] < v["need"] and v["losses"] else ""
+                need = f"{v['need']:>9.2%}"
             out.append(f"  {str(k):<22}{v['n']:>6}{v['losses']:>6}{v['wr']:>9.2%}"
-                       f"{v['need']:>9.2%}{v['net']:>10.2f}{v['cpc']:>8.2f}{flag}")
+                       f"{need}{v['net']:>10.2f}{v['cpc']:>8.2f}{flag}")
         out.append("")
     cl = clusters(bs)
     out.append(f"losses opened in the same UTC hour: {sum(len(v) for _, v in cl)} of "
@@ -188,6 +231,9 @@ def render(rule: str, bs: list[dict], max_losses: int = 40) -> str:
     out += ["", "'<' marks a cell whose win rate is below what its prices needed. These cuts were",
             "chosen after the result was known: a bad cell can nominate a NEW rule to register",
             "and test forward; it cannot re-tune this one."]
+    if c["tp"]:
+        out += ["(needed = n/a: the cell holds bets sold early, for which no such rate "
+                "exists; there '<' marks", " a cell that lost money.)"]
     return "\n".join(out)
 
 
@@ -229,6 +275,28 @@ def _selftest() -> int:
     assert _bucket(None, (1, 2)) == "unknown" and _bucket(0, (1, 2)) == "under 1"
     assert _bucket(1.5, (1, 2)) == "1-2" and _bucket(9, (1, 2)) == "2+"
     assert "no settled forward bets" in render("NONE", [])
+    # a rule that sells early: 3 take-profit wins of +$0.65, 1 settled loss of -$5.18.
+    # Settlement arithmetic would say: got 75%, needed 51.8%, could afford 1.9 losses,
+    # had 1 - and the rule is $3.23 down.
+    tp_rows = []
+    for i in range(4):
+        o, cl = pair(70 + i, "KXBTC15M", 0.50, won=False)
+        o["rule"] = cl["rule"] = "TP"
+        if i < 3:
+            cl.update(result=None, won=True, via="take_profit", exit_price=0.60,
+                      exit_fee=0.17, pnl=round(10 * 0.10 - 0.18 - 0.17, 4))
+        tp_rows += [o, cl]
+    tb = bets(tp_rows, "TP")
+    assert [b["via"] for b in tb] == ["take_profit"] * 3 + ["settlement"]
+    tc = cell(tb)
+    assert tc["tp"] == 3 and tc["need"] is None and abs(tc["net"] + 3.23) < 1e-9
+    assert abs(tc["need_real"] - 5.18 / (5.18 + 0.65)) < 1e-9          # 88.9%, not 51.8%
+    text = render("TP", tb)
+    assert "4 closed bets (3 sold early by take-profit, 1 held to settlement), 1 lost" in text
+    assert "loss: 88.85%" in text and "NEEDED to break even" not in text
+    assert "could afford" not in text and "how the bet closed" in text
+    assert cell(tb[3:])["need"] is not None                 # a held bet keeps its arithmetic
+    assert "how the bet closed" not in render("R", bs) and cell(bs)["tp"] == 0
     print("selftest OK")
     return 0
 

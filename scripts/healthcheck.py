@@ -91,6 +91,12 @@ STREAK_FAIL = 3          # consecutive bad cycles, counted by the trader, before
 # silently entering nothing. The trader counts depth_errors (this cycle) and
 # depth_error_streak (cycles in a row where checks were needed and none succeeded).
 DEPTH_STREAK_FAIL = 5
+# Updown rules (the 15-minute "Up or Down" model): a series whose Coinbase price or
+# candles cannot be read - or arrive too late - enters nothing, and the trader counts the
+# cycles in a row that needed the model and did not get it (model_error_streak). The
+# model is only needed for the two or so cycles a market spends in a rule's entry
+# window, so three in a row is already more than one whole window lost.
+MODEL_STREAK_WARN = 3
 # The quiet-rule check (see _quiet_rules): a rule with enough recent entries to have a
 # rhythm has opened nothing for longer than that rhythm allows.
 QUIET_WINDOW_DAYS = 7.0
@@ -1654,8 +1660,8 @@ def _sleeve_ledger_findings(rows: list[dict], rules, hb: dict) -> tuple[list[str
 
 def _sleeve_cycle_warnings(s: dict, blind: bool = False) -> list[str]:
     """What the last sleeve cycle says went wrong short of a failure. Per-cycle counters
-    (failed polls, skipped markets, failed list calls, failed fill checks) must be seen
-    on two runs in a row; a streak the trader counted itself, and a full cap, are states
+    (failed polls, skipped markets, failed list calls, failed fill checks on entries and
+    on take-profit exits) must be seen on two runs in a row; a streak the trader counted itself, and a full cap, are states
     already. `blind`: the fill-check streak is already a FAIL - not said twice."""
     out = []
     depth = _n(s, "depth_errors")
@@ -1685,6 +1691,27 @@ def _sleeve_cycle_warnings(s: dict, blind: bool = False) -> list[str]:
     if _confirmed("sleeves.market_errors", bool(skipped_markets)):
         out.append(f"{skipped_markets:.0f} market(s) or position(s) were skipped in the last "
                    f"cycle because handling them raised, and already at the previous check")
+    # updown rules: a dead Coinbase feed, and take-profit exits that cannot be checked.
+    # Neither touches the counters above - a cycle whose only fault is "the model had no
+    # price" has errors 0, depth_errors 0 and a clean heartbeat, 400 cycles in a row.
+    model = s.get("model_error_streak")
+    dead = sorted((k for k, v in model.items()
+                   if isinstance(v, (int, float)) and not isinstance(v, bool)
+                   and v >= MODEL_STREAK_WARN),
+                  key=lambda k: (-model[k], str(k))) if isinstance(model, dict) else []
+    if dead:
+        shown = ", ".join(f"{k} x{model[k]:.0f}" for k in dead[:4])
+        more = f" (+{len(dead) - 4} more)" if len(dead) > 4 else ""
+        out.append(f"the Up/Down model cannot price {len(dead)} series - cycles in a row "
+                   f"without a usable Coinbase price or candles: {shown}{more}; the "
+                   f"updown rules on them are entering nothing (the reason is in "
+                   f"logs/sleeve_paper.log)")
+    tp = _n(s, "tp_depth_errors")
+    if _confirmed("sleeves.tp_depth_errors", bool(tp)):
+        out.append(f"take-profit exits are not being made: {tp:.0f} position(s) reached "
+                   f"their take-profit in the last cycle and could not be sold because the "
+                   f"order-book lookup failed, and already at the previous check - they "
+                   f"are riding to settlement instead (see [auth])")
     skipped = s.get("skipped")
     cap = _n(skipped, "open_cap") if isinstance(skipped, dict) else None
     if cap:

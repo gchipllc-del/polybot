@@ -650,6 +650,49 @@ def test_per_cycle_counters_warn_only_when_seen_on_two_runs(results, world):
     assert any("list calls are failing: 1 of 11 series" in m for m in warns)
 
 
+def test_a_dead_coinbase_feed_is_a_warning(results, world):
+    """Updown rules: 400 cycles in a row (13 hours) with no usable Coinbase price for
+    both series read '[OK] 7 rules on 13 sleeves' - errors 0, depth_errors 0, and every
+    updown rule entering nothing. The trader counts the streak; the watchdog now reads it."""
+    hb = dict(NEW_SLEEVE_HEARTBEAT, model_errors=2, tp_exits=0, tp_depth_errors=0,
+              tp_ungated=0, updown={"no_model": 4},
+              model_error_streak={"KXBTC15M": 400, "KXETH15M": 399, "KXSOL15M": 2})
+    warn, ok = _sleeves(world, results, hb)
+    assert warn[0] == hc.WARN and ok[0] == hc.OK
+    assert "Up/Down model cannot price 2 series" in warn[1]
+    assert "KXBTC15M x400, KXETH15M x399" in warn[1] and "KXSOL15M" not in warn[1]
+    assert "logs/sleeve_paper.log" in warn[1]
+    # a streak the trader counted itself is a state already: no second run is needed,
+    # and one or two cycles (a slow first backfill) are not a dead feed
+    for quiet in ({}, {"KXBTC15M": hc.MODEL_STREAK_WARN - 1}, None, "x", {"KXBTC15M": True},
+                  {"KXBTC15M": None}):
+        assert [st for st, _ in _sleeves(world, results, dict(
+            hb, model_error_streak=quiet))] == [hc.OK], quiet
+    assert [st for st, _ in _sleeves(world, results, dict(
+        hb, model_error_streak={"KXBTC15M": hc.MODEL_STREAK_WARN}))] == [hc.WARN, hc.OK]
+    # a heartbeat from before the updown rule kind has none of these keys: unknown
+    assert [st for st, _ in _sleeves(world, results, NEW_SLEEVE_HEARTBEAT)] == [hc.OK]
+
+
+def test_take_profit_exits_that_cannot_be_checked_warn_when_seen_twice(results, world):
+    """A take-profit exit whose order-book lookup fails is not made, and does not feed
+    depth_errors (that counts entries): with only exits needing a check the existing
+    fill-check alarm never fired."""
+    hb = dict(NEW_SLEEVE_HEARTBEAT, depth_errors=0, depth_error_streak=0, model_errors=0,
+              model_error_streak={}, tp_exits=0, tp_depth_errors=3, tp_ungated=0, updown={})
+    hc._begin_run()
+    assert [st for st, _ in _sleeves(world, results, hb)] == [hc.OK]
+    world.next_run(15)
+    said = _sleeves(world, results, hb)
+    warns = [m for st, m in said if st == hc.WARN]
+    assert len(warns) == 1 and said[-1][0] == hc.OK
+    assert "take-profit exits are not being made: 3 position(s)" in warns[0]
+    world.next_run(15)                            # one clean cycle starts the count again
+    assert [st for st, _ in _sleeves(world, results, dict(hb, tp_depth_errors=0))] == [hc.OK]
+    world.next_run(15)
+    assert [st for st, _ in _sleeves(world, results, hb)] == [hc.OK]
+
+
 def test_a_rule_at_its_open_position_cap_is_a_warning(results, world):
     """sleeve-trader#1, case 4: results stopped arriving, the rule reached its cap of 50
     and skipped every event from then on - '[OK] ... 64 open' on 64 of 64 runs."""

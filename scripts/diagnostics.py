@@ -261,7 +261,8 @@ def check_b1_ledger_structure(rows: list[dict]) -> tuple[bool, str]:
 def check_b2_ledger_conservation(rows: list[dict]) -> tuple[bool, str]:
     """B: every close recomputes EXACTLY (integer $1e-4) from its OWN OPEN:
     win -> contracts*(1-price) - fee ; loss -> -contracts*price - fee, with the win
-    decided by the close's result against the OPEN's side. The close's own price and
+    decided by the close's result against the OPEN's side; a take-profit close ->
+    contracts*(exit_price-price) - fee - exit_fee. The close's own price and
     side must match the open: a close rewritten to the other side with consistent
     P&L is exactly the corruption a close-only recomputation cannot see."""
     start = _recent_start(rows)
@@ -292,7 +293,17 @@ def check_b2_ledger_conservation(rows: list[dict]) -> tuple[bool, str]:
         res = r.get("result")
         won = (res == o_side) if res in ("yes", "no") else bool(r.get("won"))
         c = int(_num(o.get("contracts")) or 1)
-        want = (c * (U - price_u) - fee_u) if won else (-c * price_u - fee_u)
+        if r.get("via") == "take_profit":
+            # sold before settlement (sleeve_paper's updown rules): a second order with
+            # its own fee - contracts*(exit_price - price) - fee - exit_fee
+            exit_u, xfee_u = _u(r.get("exit_price")), _u(r.get("exit_fee") or 0.0)
+            if exit_u is None or xfee_u is None or not 0 < exit_u < U:
+                problems.append((i, f"{tag} take-profit close with an unusable exit "
+                                    f"(exit_price={r.get('exit_price')!r})"))
+                continue
+            want = c * (exit_u - price_u) - fee_u - xfee_u
+        else:
+            want = (c * (U - price_u) - fee_u) if won else (-c * price_u - fee_u)
         s_stored += pnl_u
         s_want += want
         if want != pnl_u:
@@ -331,7 +342,8 @@ def check_c2_ledger_field_identity(rows: list[dict],
                                    stage0_rows: list[dict]) -> tuple[bool, str]:
     """C: closes are internally AND externally consistent: result is yes/no, it
     matches the collector's own settlement for that market (when the collector has
-    one), and won == (result == the OPEN's side)."""
+    one), and won == (result == the OPEN's side). A take-profit close (via =
+    "take_profit") has no result by design: there, won == (pnl > 0)."""
     start = _recent_start(rows)
     by_tk: dict[str, set] = {}
     for r in stage0_rows:
@@ -351,6 +363,16 @@ def check_c2_ledger_field_identity(rows: list[dict],
         n += 1
         tag = f"{key[0]}/{key[1]}"
         res = r.get("result")
+        if r.get("via") == "take_profit":
+            # sold before the market resolved: there is no result to check, and `won`
+            # can only mean "made money"
+            pnl = _num(r.get("pnl"))
+            if res is not None:
+                problems.append((i, f"{tag} take-profit close carries a result {res!r}"))
+            elif pnl is None or bool(r.get("won")) != (pnl > 0):
+                problems.append((i, f"{tag} won={r.get('won')} but its take-profit "
+                                    f"pnl is {r.get('pnl')!r}"))
+            continue
         if res not in ("yes", "no"):
             problems.append((i, f"{tag} result {res!r} is not yes/no"))
             continue
