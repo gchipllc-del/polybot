@@ -56,3 +56,9 @@ data/locks/
 data/archive/
 data/*heartbeat*.json
 data/news_verdict.json
+
+# Up/Down history study (scripts/updown_research.py): downloaded candles and its output.
+# data/*.jsonl above does not reach a subfolder or a .json file.
+data/candles/
+data/updown_study.json
+data/updown_study.json.tmp
