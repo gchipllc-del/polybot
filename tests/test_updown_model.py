@@ -36,10 +36,33 @@ def test_constants_are_the_indicators():
 
 
 def test_warmup_docstring_arithmetic():
-    """The 13% the WARMUP_MIN note quotes is the seed's real weight after 240 returns."""
-    assert WARMUP_MIN == 240
+    """The floor is the indicator's own 1000 bars, and the weights the WARMUP_MIN note
+    quotes for the seed (13.5% after 240 returns, 0.02% after 1000) are the real ones."""
+    assert WARMUP_MIN == 1000
     assert abs((1 - 2 / 241) ** 240 - 0.135) < 0.001
-    assert (1 - 2 / 241) ** 1200 < 1e-4
+    assert abs((1 - 2 / 241) ** 1000 - 0.0002) < 0.0001
+    assert um.BACKFILL_PAGES * um.PAGE_BARS - 2 >= WARMUP_MIN     # one backfill clears it
+
+
+def test_warmup_refuses_a_history_the_seed_still_owns():
+    """The case that set the floor: the first return on file is a violent one (5%), the
+    rest are a quiet 0.1%. The seed enters the slow average uncapped - as in the
+    indicator - so a short history reports several times the real volatility. With the
+    240-return floor this was PRICED at 13x and 10x the truth; now it is refused until
+    1000 returns, by which point the seed is nearly gone."""
+    closes = [100.0, 105.0]
+    for i in range(1300):
+        closes.append(closes[-1] * math.exp(0.001 * (1 if i % 2 else -1)))
+    for n in (241, 300, 999):
+        assert sigma_from_closes(_points(closes[:n + 1])) == (None, n)
+    um_old = um.WARMUP_MIN
+    um.WARMUP_MIN = 240                     # what the old floor would have stated
+    try:
+        assert sigma_from_closes(_points(closes[:242]))[0] > 10 * 0.001
+    finally:
+        um.WARMUP_MIN = um_old
+    sig, n = sigma_from_closes(_points(closes[:1001]))
+    assert n == 1000 and 0.001 <= sig < 0.0012
 
 
 # ---------------------------------------------------------------------------- fair_up
@@ -142,6 +165,15 @@ def test_pick_side_takes_only_a_priced_in_margin():
     assert pick_side(0.70, 0.66, 0.40, 0.05) is None
 
 
+def test_pick_side_refuses_a_margin_that_is_not_a_probability():
+    """A margin typed in points (3 for "3 points") silently meant "never bet"; a negative
+    one was obeyed and turned the test into a subsidy. Both are refused."""
+    assert pick_side(0.9, 0.5, 0.5, 0.03)[0] == "yes"
+    for bad in (3, 0.5, 1, -0.01, -0.5, float("inf"), None, "x", True):
+        assert pick_side(0.9, 0.5, 0.5, bad) is None, bad
+    assert pick_side(0.9, 0.5, 0.5, 0.0)[0] == "yes" and pick_side(0.9, 0.5, 0.5, 0.49) is None
+
+
 def test_pick_side_larger_edge_and_missing_quotes():
     # both sides positive (a mis-quoted book): the larger edge wins
     assert pick_side(0.60, 0.50, 0.20, 0.02)[0] == "no"    # .08 vs .18
@@ -219,13 +251,13 @@ def test_sigma_cap_limits_one_huge_return():
     """One violent minute moves the fast average by at most 2/16 * (9 - 1) * vF (it
     doubles) and the slow one by 2/241 * 8 * vS - not by the return's own size."""
     r = 0.001
-    closes = _zigzag(400, r)
+    closes = _zigzag(1100, r)
     base, _ = sigma_from_closes(_points(closes))
     assert abs(base - r) < 1e-12
     shocked, n = sigma_from_closes(_points(closes + [closes[-1] * math.exp(0.20)]))
     v = r * r
     want = math.sqrt(0.5 * (v + 2 / 16 * 8 * v) + 0.5 * (v + 2 / 241 * 8 * v))
-    assert n == 400 and abs(shocked - want) < 1e-12
+    assert n == 1100 and abs(shocked - want) < 1e-12
     uncapped = math.sqrt(0.5 * (v + 2 / 16 * (0.04 - v)) + 0.5 * (v + 2 / 241 * (0.04 - v)))
     assert shocked < uncapped / 30
 
@@ -233,42 +265,42 @@ def test_sigma_cap_limits_one_huge_return():
 def test_sigma_zero_average_takes_the_return_uncapped():
     """Pine's `vF > 0 ? min(...) : r2`: from a dead-flat history there is nothing to cap
     against, so the first move enters whole."""
-    closes = [100.0] * 300 + [100.0 * math.exp(0.01)]
+    closes = [100.0] * 1100 + [100.0 * math.exp(0.01)]
     sig, n = sigma_from_closes(_points(closes))
     r2 = 0.01 ** 2
-    assert n == 300 and abs(sig - math.sqrt(0.5 * 2 / 16 * r2 + 0.5 * 2 / 241 * r2)) < 1e-15
-    assert sigma_from_closes(_points([100.0] * 300)) == (0.0, 299)
+    assert n == 1100 and abs(sig - math.sqrt(0.5 * 2 / 16 * r2 + 0.5 * 2 / 241 * r2)) < 1e-15
+    assert sigma_from_closes(_points([100.0] * 1100)) == (0.0, 1099)
     assert fair_up(0.001, 0.0, 5, 0.9) is None
 
 
 def test_sigma_gap_is_not_a_return():
     r = 0.001
-    closes = _zigzag(300, r)
+    closes = _zigzag(1100, r)
     pts = _points(closes)
     last_t = pts[-1][0]
     # ten missing minutes, then the price is 30% higher and carries on zig-zagging there
     after = [(last_t + 600 + 60 * i, 130.0 * math.exp(r * (i % 2))) for i in range(50)]
     sig, n = sigma_from_closes(pts + after)
-    assert n == 299 + 49                       # the pair across the hole is not counted
+    assert n == 1099 + 49                      # the pair across the hole is not counted
     assert abs(sig - r) < 1e-12                # and the 30% jump never touched sigma
     # the same closes on a clock with no hole DO see the jump (capped) - so the test bites
     sig2, n2 = sigma_from_closes(_points(closes + [c for _, c in after]))
-    assert n2 == 349 and sig2 > r * 1.0001
+    assert n2 == 1149 and sig2 > r * 1.0001
 
 
 def test_sigma_ignores_duplicates_disorder_and_bad_closes():
     r = 0.001
-    pts = _points(_zigzag(300, r))
-    assert sigma_from_closes(pts + [pts[-1]])[1] == 299              # duplicate minute
-    assert sigma_from_closes(pts + [(pts[-1][0] - 120, 55.0)])[1] == 299   # out of order
-    assert sigma_from_closes(pts + [(pts[-1][0] + 30, 55.0)])[1] == 299    # half a minute
+    pts = _points(_zigzag(1100, r))
+    assert sigma_from_closes(pts + [pts[-1]])[1] == 1099             # duplicate minute
+    assert sigma_from_closes(pts + [(pts[-1][0] - 120, 55.0)])[1] == 1099  # out of order
+    assert sigma_from_closes(pts + [(pts[-1][0] + 30, 55.0)])[1] == 1099   # half a minute
     # a bad close breaks the chain on both sides: two returns lost, none invented
     for bad in (None, float("nan"), 0.0, -5.0, "x"):
         broken = list(pts)
         broken[150] = (broken[150][0], bad)
         sig, n = sigma_from_closes(broken)
-        assert n == 297 and abs(sig - r) < 1e-12
-    assert sigma_from_closes(pts + [("junk",), None, 7])[1] == 299
+        assert n == 1097 and abs(sig - r) < 1e-12
+    assert sigma_from_closes(pts + [("junk",), None, 7])[1] == 1099
 
 
 def test_sigma_warmup_floor():
@@ -559,6 +591,189 @@ def test_fuzz_never_raises():
         assert pattern_signal(whole)["dir"] in (1, -1, 0)
 
 
+# ---------------------------------------------------------------------------- tick grid
+def _on_grid(ticks, tick, base):
+    """Bars given in whole ticks -> prices: base + k * tick, rounded the way a feed's
+    decimal strings are (so each price is the float nearest a decimal on the grid)."""
+    digits = max(0, -int(math.floor(math.log10(tick))) + 1)
+    return [tuple(round(base + k * tick, digits) for k in bar) for bar in ticks]
+
+
+# every bar below sits EXACTLY on a threshold of its pattern (in ticks: o, h, l, c)
+_T_DOWN = [(50 - 5 * i, 51 - 5 * i, 44 - 5 * i, 45 - 5 * i) for i in range(5)]   # to 25
+_T_UP = [(-50 + 5 * i, -44 + 5 * i, -51 + 5 * i, -45 + 5 * i) for i in range(5)]  # to -25
+ON_THRESHOLD = {
+    # body 1 of range 10: exactly the 10% of a doji
+    "doji": [(0, 6, -4, 1)],
+    # body 3, lower shadow 6 = exactly 2x, upper shadow 1 of range 10 = exactly 10%
+    "hammer": _T_DOWN + [(22, 26, 16, 25)],
+    "inverted_hammer": _T_DOWN + [(22, 31, 21, 25)],
+    # first bar body 10 of range 20 = exactly "long"; inside body 5 = exactly half
+    "bullish_harami": _T_DOWN + [(25, 30, 10, 15), (17, 23, 16, 22)],
+    # star body 3 = exactly 30% of the first body (10), sitting exactly AT the first close
+    "morning_star": _T_DOWN + [(25, 30, 10, 15), (15, 16, 11, 12), (12, 22, 11, 21)],
+    # each soldier: body 6 of range 12 = exactly 50%, upper shadow 3 = exactly 25%; the
+    # second and third open exactly AT the previous open / close
+    "three_white_soldiers": _T_DOWN + [(25, 34, 22, 31), (25, 35, 23, 32), (32, 41, 29, 38)],
+    # the trend itself on its threshold: change -5 = exactly 0.5 x mean range (10)
+    "hammer_after_a_threshold_trend":
+        [(40 - i, 45 - i, 35 - i, 39 - i) if i < 4 else (36, 41, 31, 34) for i in range(5)]
+        + [(31, 35, 25, 34)],
+}
+
+
+@pytest.mark.parametrize("name", sorted(ON_THRESHOLD))
+def test_a_bar_on_a_threshold_reads_the_same_at_every_price_level(name):
+    """Prices sit on a tick grid, so bars land exactly on a documented threshold all the
+    time. Compared in raw floats, "body <= 10% of range" was true for the same 1-tick
+    body in a 10-tick range at three price levels in four (1.1381/1.1387/1.1377/1.1382
+    was the published miss). The same shape must be the same pattern wherever it sits."""
+    want = name.split("_after_")[0]
+    rng = random.Random(7)
+    grids = [(0.0001, 0.5, 3.0), (0.00001, 0.05, 0.4), (0.01, 50.0, 700.0),
+             (0.01, 20000.0, 130000.0), (0.001, 1.0, 9.0)]
+    for tick, lo, hi in grids:
+        for _ in range(400):
+            base = round(rng.uniform(lo, hi) / tick) * tick
+            bars = _on_grid(ON_THRESHOLD[name], tick, base)
+            assert want in [n for n, _ in detect_patterns(bars)], (name, tick, bars[-1])
+            flipped = _on_grid([(-o, -l, -h, -c) for o, h, l, c in ON_THRESHOLD[name]],
+                               tick, base)
+            got = [n for n, _ in detect_patterns(flipped)]
+            twin = {"doji": "doji", "hammer": "shooting_star",
+                    "inverted_hammer": "hanging_man", "bullish_harami": "bearish_harami",
+                    "morning_star": "evening_star",
+                    "three_white_soldiers": "three_black_crows"}[want]
+            assert twin in got, (name, tick, flipped[-1])
+
+
+def test_the_published_miss():
+    assert detect_patterns([(1.1381, 1.1387, 1.1377, 1.1382)]) == [("doji", 0)]
+
+
+def test_one_tick_past_a_threshold_is_still_past_it():
+    """The tolerance forgives float noise, not a tick: a body of 2 ticks in a range of
+    10 is not a doji, at any price level."""
+    rng = random.Random(8)
+    for tick, lo, hi in ((0.0001, 0.5, 3.0), (0.01, 20000.0, 130000.0)):
+        for _ in range(500):
+            base = round(rng.uniform(lo, hi) / tick) * tick
+            assert detect_patterns(_on_grid([(0, 6, -4, 2)], tick, base)) == []
+            # lower shadow 5 against a body of 3: under 2x by one tick - no hammer
+            assert "hammer" not in [n for n, _ in detect_patterns(
+                _on_grid(_T_DOWN + [(22, 26, 17, 25)], tick, base))]
+
+
+def test_fuzz_on_a_tick_grid_is_mirror_symmetric():
+    """Random bars on a coarse grid hit exact ratios constantly. The mirror image of any
+    history must give the mirror-image patterns; raw floats disagreed about 1% of the
+    time, always on a bar sitting on a threshold."""
+    twins = {"hammer": "shooting_star", "inverted_hammer": "hanging_man",
+             "bullish_engulfing": "bearish_engulfing", "piercing_line": "dark_cloud_cover",
+             "bullish_harami": "bearish_harami", "morning_star": "evening_star",
+             "three_white_soldiers": "three_black_crows", "doji": "doji"}
+    twins.update({v: k for k, v in twins.items()})
+    rng = random.Random(12)
+    tick, seen = 0.0001, 0
+    k = 12000
+    ticks = []
+    for _ in range(3000):
+        o = k
+        c = o + rng.randint(-6, 6)
+        ticks.append((o, max(o, c) + rng.randint(0, 4), min(o, c) - rng.randint(0, 4), c))
+        k = c
+    bars = _on_grid(ticks, tick, 0.0)
+    # reflected about a level that is NOT a round number of ticks from the walk, so the
+    # two copies do not share their float rounding (about 30 mismatches before the fix)
+    mirror = _on_grid([(25001 - o, 25001 - l, 25001 - h, 25001 - c) for o, h, l, c in ticks],
+                      tick, 0.0)
+    for i in range(8, len(bars)):
+        a = detect_patterns(bars[i - 8:i + 1])
+        b = detect_patterns(mirror[i - 8:i + 1])
+        assert sorted((twins[n], -d) for n, d in a) == sorted(b), (i, a, b)
+        seen += bool(a)
+    assert seen > 300
+
+
+# ---------------------------------------------------------------------------- holes
+def _timed(bars, t0=1_700_000_040, at=None):
+    """(o, h, l, c) bars -> (epoch, o, h, l, c), one a minute, or at the given epochs."""
+    at = at if at is not None else [t0 + 60 * i for i in range(len(bars))]
+    return [(t,) + tuple(b) for t, b in zip(at, bars)]
+
+
+def test_a_pattern_is_not_drawn_across_missing_minutes():
+    """Five falling bars, an HOUR with no bars, then a hammer: reported as a hammer after
+    a decline, while sigma_from_closes correctly refused the pair across the hole."""
+    good = CASES["hammer"][1]
+    t0 = 1_700_000_040
+    assert detect_patterns(_timed(good)) == [("hammer", 1)]
+    late = [t0 + 60 * i for i in range(5)] + [t0 + 240 + 3600]
+    assert detect_patterns(_timed(good, at=late)) == []
+    assert pattern_signal(_timed(good, at=late)) == {"dir": 0, "names": []}
+    # a hole INSIDE the trend bars is the same thing
+    split = [t0, t0 + 60] + [t0 + 7200 + 60 * i for i in range(4)]
+    assert detect_patterns(_timed(good, at=split)) == []
+    # one missing minute is a hole too, and a duplicate or reversed stamp is not a minute
+    for bad in ([0, 60, 120, 180, 240, 360], [0, 60, 120, 180, 300, 360],
+                [0, 60, 120, 180, 240, 240], [0, 60, 120, 180, 240, 180]):
+        assert detect_patterns(_timed(good, at=[t0 + x for x in bad])) == [], bad
+    # a pattern that needs no trend still reads its own bar
+    doji = (98.0, 98.2, 97.8, 98.01)
+    assert detect_patterns(_timed(good[:5] + [doji], at=late)) == [("doji", 0)]
+    # a hole older than anything the pattern reads changes nothing
+    older = [t0 - 9000] + [t0 + 60 * i for i in range(6)]
+    assert detect_patterns(_timed([good[0]] + good, at=older)) == [("hammer", 1)]
+    # dict bars carry their time as "t"
+    as_dicts = [dict(zip("tohlc", b)) for b in _timed(good, at=late)]
+    assert detect_patterns(as_dicts) == []
+    assert detect_patterns([dict(zip("tohlc", b)) for b in _timed(good)]) == [("hammer", 1)]
+
+
+def test_multi_bar_patterns_need_their_own_bars_adjacent():
+    t0 = 1_700_000_040
+    for name in ("bullish_engulfing", "morning_star", "three_black_crows"):
+        direction, good, _ = CASES[name]
+        whole = [t0 + 60 * i for i in range(len(good))]
+        assert (name, direction) in detect_patterns(_timed(good, at=whole))
+        torn = whole[:-1] + [whole[-1] + 600]                 # the last bar comes late
+        assert name not in [n for n, _ in detect_patterns(_timed(good, at=torn))]
+        torn = whole[:5] + [t + 600 for t in whole[5:]]       # trend, hole, pattern
+        assert name not in [n for n, _ in detect_patterns(_timed(good, at=torn))]
+
+
+def test_pattern_signal_does_not_look_back_past_a_hole():
+    """"One or two minutes old" must mean minutes. A hammer that completed before a
+    ten-minute hole is not the current picture."""
+    hammer = CASES["hammer"][1]
+    quiet = (98.0, 98.3, 97.9, 98.2)
+    t0 = 1_700_000_040
+    seq = hammer + [quiet]
+    whole = [t0 + 60 * i for i in range(len(seq))]
+    assert pattern_signal(_timed(seq, at=whole), lookback=2) == {"dir": 1, "names": ["hammer"]}
+    torn = whole[:-1] + [whole[-1] + 600]
+    assert pattern_signal(_timed(seq, at=torn), lookback=2) == {"dir": 0, "names": []}
+    assert pattern_signal(_timed(seq, at=torn), lookback=3) == {"dir": 0, "names": []}
+    # bars without a time cannot be checked and are read as before
+    assert pattern_signal(seq, lookback=2) == {"dir": 1, "names": ["hammer"]}
+
+
+def test_a_flat_bar_is_not_an_inside_day_or_a_star():
+    """A bar with no range is a minute nothing traded in. It was refused as a doji and
+    accepted as the second bar of a harami and as the star of a morning star."""
+    names = lambda bars: [n for n, _ in detect_patterns(bars)]
+    assert "bullish_harami" in names(CASES["bullish_harami"][1])
+    assert names(DOWN + [BLACK, (97.8, 97.8, 97.8, 97.8)]) == []
+    assert names(UP + [WHITE, (102.2, 102.2, 102.2, 102.2)]) == []
+    # a doji WITH a range inside the body is the book's harami cross: still a harami
+    assert "bullish_harami" in names(DOWN + [BLACK, (97.8, 97.9, 97.75, 97.8)])
+    star = CASES["morning_star"][1]
+    assert "morning_star" in names(star)
+    assert "morning_star" not in names(star[:-2] + [(97.35, 97.35, 97.35, 97.35), star[-1]])
+    star = CASES["evening_star"][1]
+    assert "evening_star" not in names(star[:-2] + [(102.65, 102.65, 102.65, 102.65), star[-1]])
+
+
 # ---------------------------------------------------------------------------- candle feed
 class FakeCoinbase:
     """One candle a minute up to and including the minute that holds `now` (the forming
@@ -643,8 +858,10 @@ def test_fetch_candles_drops_malformed_and_dedups():
     bars = fetch_candles("BTC-USD", lambda url, params: rows)
     assert bars == [(120, 9.0, 11.0, 8.0, 10.0), (180, 10.0, 12.0, 9.0, 11.0),
                     (480, 9.0, 11.0, 8.0, 10.0)]
-    assert fetch_candles("BTC-USD", lambda url, params: {"message": "NotFound"}) == []
-    assert fetch_candles("BTC-USD", lambda url, params: None) == []
+    # an answer that is not a list is a request that failed, not a quiet market
+    for not_candles in ({"message": "Public rate limit exceeded"}, None, "error", 7):
+        with pytest.raises(um.NotCandles):
+            fetch_candles("BTC-USD", lambda url, params: not_candles)
     assert fetch_candles("BTC-USD", lambda url, params: []) == []
     with pytest.raises(RuntimeError):
         fetch_candles("BTC-USD", _boom)
@@ -783,11 +1000,76 @@ def test_cache_missing_minutes_stay_missing():
     assert sigma_from_closes(closes_of(bars))[1] == 1198 - 4 - 2
 
 
-def test_cache_empty_product_is_just_empty():
+def test_cache_product_that_does_not_exist_is_an_error_every_time():
     cache = CandleCache()
     assert cache.update("BNB-USD", lambda url, params: {"message": "NotFound"}, NOW) == []
+    assert cache.errors["BNB-USD"] == 1 and "NotFound" in cache.last_error["BNB-USD"]
     assert cache.update("BNB-USD", _boom, NOW) == []
-    assert cache.errors["BNB-USD"] == 1
+    assert cache.errors["BNB-USD"] == 2 and cache.error_streak["BNB-USD"] == 2
+
+
+@pytest.mark.parametrize("answer", [{"message": "Public rate limit exceeded"}, []])
+def test_cache_backfill_with_empty_pages_is_not_a_backfill(answer):
+    """Coinbase answers HTTP 200 with an error object, or with no rows, for the OLDER
+    backfill pages. Before: the product was marked backfilled, no error was counted, the
+    cache stayed 300 bars deep for good and (under the old 240 floor) was priced. Now the
+    thin history is refused, and the backfill is asked again until it is whole."""
+    cb = FakeCoinbase(NOW)
+    state = {"broken": True, "paged": 0}
+
+    def get(url, params=None):
+        if "start" in (params or {}):
+            state["paged"] += 1
+            end = datetime.strptime(params["end"], "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc).timestamp()
+            if state["broken"] and end < cb.now // 60 * 60:
+                return answer
+        return cb.get(url, params)
+
+    cache = CandleCache()
+    bars = cache.update("BTC-USD", get, NOW)
+    assert len(bars) == 299 and "BTC-USD" not in cache._backfilled
+    assert sigma_from_closes(closes_of(bars)) == (None, 298)        # refused, not priced
+    if isinstance(answer, dict):
+        assert cache.error_streak["BTC-USD"] == 1
+        assert "rate limit" in cache.last_error["BTC-USD"]
+    for k in range(1, 4):                       # still broken: asked again, every cycle
+        before = state["paged"]
+        cb.now = NOW + 120 * k
+        bars = cache.update("BTC-USD", get, cb.now)
+        assert state["paged"] > before and "BTC-USD" not in cache._backfilled
+        assert sigma_from_closes(closes_of(bars))[0] is None
+    state["broken"] = False                     # Coinbase recovers: one cycle heals it
+    cb.now = NOW + 600
+    bars = cache.update("BTC-USD", get, cb.now)
+    assert len(bars) >= 1199 and "BTC-USD" in cache._backfilled
+    assert cache.error_streak["BTC-USD"] == 0
+    assert sigma_from_closes(closes_of(bars))[0] is not None
+    calls = len(cb.calls)
+    cb.now = NOW + 720
+    cache.update("BTC-USD", get, cb.now)
+    assert len(cb.calls) == calls + 1 and cb.calls[-1][1] == {"granularity": 60}
+
+
+@pytest.mark.parametrize("answer", [{"message": "Public rate limit exceeded"}, [],
+                                    [["junk"], None]])
+def test_cache_newest_page_without_a_candle_is_a_failed_request(answer):
+    """On the one-request-a-cycle path too: an error object or an empty newest page left
+    error_streak at 0, and only staleness - three minutes later - said anything."""
+    cb = FakeCoinbase(NOW)
+    cache = CandleCache()
+    held = cache.update("BTC-USD", cb.get, NOW)
+    assert "BTC-USD" in cache._backfilled
+    for k in (1, 2):
+        assert cache.update("BTC-USD", lambda url, params=None: answer, NOW + 60 * k) == held
+        assert cache.error_streak["BTC-USD"] == k and cache.errors["BTC-USD"] == k
+    cb.now = NOW + 180
+    assert len(cache.update("BTC-USD", cb.get, cb.now)) == len(held) + 3
+    assert cache.error_streak["BTC-USD"] == 0
+    # and a first call whose newest page is empty is an error, not an empty product
+    fresh = CandleCache()
+    assert fresh.update("ETH-USD", lambda url, params=None: [], NOW) == []
+    assert fresh.error_streak["ETH-USD"] == 1 and "ETH-USD" not in fresh._backfilled
 
 
 def test_selftest_passes(capsys):
